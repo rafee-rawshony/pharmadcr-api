@@ -1,13 +1,13 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
-import { getConnection } from './src/config/db.js';
+import multer from 'multer';
+import { getConnection, closeConnection, closePool } from './src/config/db.js';
 import authRoutes from './src/routes/authRoutes.js';
 import syncRoutes from './src/routes/syncRoutes.js';
 import mpoRoutes from './src/routes/mpoRoutes.js';
 import sapRoutes from './src/routes/sapRoutes.js';
 
-dotenv.config();
 const app = express();
 
 app.use(cors());
@@ -41,13 +41,54 @@ app.get('/api/v1/health', async (req, res) => {
   } catch (error) {
     res.status(500).json({ status: 'ERROR', error: error.message });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
+// 404 handler for unknown routes
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// Global JSON error handler (Multer, malformed JSON, unexpected errors)
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Uploaded file exceeds the 5MB size limit'
+        : err.message;
+    return res.status(400).json({ success: false, message });
+  }
+
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid JSON request body',
+    });
+  }
+
+  const statusCode = err.statusCode || 500;
+  res.status(statusCode).json({
+    success: false,
+    message: err.message || 'Internal server error',
+  });
+});
+
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
 });
+
+async function shutdown(signal) {
+  console.log(`Received ${signal}, shutting down gracefully...`);
+  server.close(async () => {
+    await closePool();
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

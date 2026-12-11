@@ -2,11 +2,10 @@ import express from 'express';
 import multer from 'multer';
 import path from 'path';
 import { v2 as cloudinary } from 'cloudinary';
-import dotenv from 'dotenv';
-import { getConnection } from '../config/db.js';
+import 'dotenv/config';
+import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
-dotenv.config();
 const router = express.Router();
 
 // Configure Cloudinary using environment variables
@@ -16,18 +15,39 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+function parseDateValue(value, fieldName, required = false) {
+  if (value === undefined || value === null || value === '') {
+    if (required) throw new Error(`${fieldName} is required`);
+    return null;
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid date for ${fieldName}`);
+  }
+  return parsed;
+}
+
+function toNullableNumber(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
 // Store uploaded file temporarily in memory buffer instead of local disk
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // Max 5MB
   fileFilter: (req, file, cb) => {
-    const allowed = /jpeg|jpg|png|webp/;
-    const isExtValid = allowed.test(path.extname(file.originalname).toLowerCase());
-    const isMimeValid = allowed.test(file.mimetype);
+    const allowedExt = /^\.(jpeg|jpg|png|webp)$/;
+    const allowedMime = /^image\/(jpeg|jpg|png|webp)$/;
+    const isExtValid = allowedExt.test(path.extname(file.originalname).toLowerCase());
+    const isMimeValid = allowedMime.test(file.mimetype.toLowerCase());
     if (isExtValid && isMimeValid) {
       cb(null, true);
     } else {
-      cb(new Error('Only JPG, PNG, or WEBP images are allowed'));
+      const err = new Error('Only JPG, PNG, or WEBP images are allowed');
+      err.statusCode = 400;
+      cb(err);
     }
   },
 });
@@ -118,16 +138,14 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
 // POST /api/v1/sync/visits - Upload offline DCR visits in batch
 router.post('/visits', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
-  const { visits } = req.body;
+  const { visits } = req.body || {};
 
   if (!Array.isArray(visits) || visits.length === 0) {
     return res.status(400).json({
@@ -145,6 +163,16 @@ router.post('/visits', authenticateToken, async (req, res) => {
 
     for (const visit of visits) {
       try {
+        if (!visit || typeof visit !== 'object') {
+          throw new Error('Visit item must be an object');
+        }
+        if (!visit.visit_id) {
+          throw new Error('visit_id is required');
+        }
+        if (!visit.doctor_id) {
+          throw new Error('doctor_id is required');
+        }
+
         // Skip duplicate visit_id
         const existing = await connection.execute(
           `SELECT COUNT(*) AS cnt FROM visit_logs WHERE visit_id = :visit_id`,
@@ -156,9 +184,9 @@ router.post('/visits', authenticateToken, async (req, res) => {
           continue;
         }
 
-        const visitDateObj = new Date(visit.visit_date);
-        const checkInObj = visit.check_in_time ? new Date(visit.check_in_time) : null;
-        const checkOutObj = visit.check_out_time ? new Date(visit.check_out_time) : null;
+        const visitDateObj = parseDateValue(visit.visit_date, 'visit_date', true);
+        const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
+        const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
 
         // Insert main visit log
         await connection.execute(
@@ -175,13 +203,13 @@ router.post('/visits', authenticateToken, async (req, res) => {
             visit_id: visit.visit_id,
             mpo_id,
             doctor_id: visit.doctor_id,
-            plan_id: visit.plan_id || null,
+            plan_id: visit.plan_id ?? null,
             visit_date: visitDateObj,
             check_in_time: checkInObj,
             check_out_time: checkOutObj,
-            check_in_lat: visit.check_in_lat || null,
-            check_in_lng: visit.check_in_lng || null,
-            distance_meters: visit.distance_meters || null,
+            check_in_lat: toNullableNumber(visit.check_in_lat),
+            check_in_lng: toNullableNumber(visit.check_in_lng),
+            distance_meters: toNullableNumber(visit.distance_meters),
             remarks: visit.remarks || null,
           },
           { autoCommit: false }
@@ -190,7 +218,10 @@ router.post('/visits', authenticateToken, async (req, res) => {
         // Insert detailed products and deduct sample stock
         if (Array.isArray(visit.items)) {
           for (const item of visit.items) {
-            const sampleQty = Number(item.sample_qty_given) || 0;
+            if (!item?.product_id) {
+              throw new Error('Visit item product_id is required');
+            }
+            const sampleQty = Math.max(0, Number(item.sample_qty_given) || 0);
 
             await connection.execute(
               `INSERT INTO visit_items (
@@ -242,9 +273,9 @@ router.post('/visits', authenticateToken, async (req, res) => {
         await connection.commit();
         syncedIds.push(visit.visit_id);
       } catch (visitErr) {
-        await connection.rollback();
+        await safeRollback(connection);
         failedVisits.push({
-          visit_id: visit.visit_id,
+          visit_id: visit?.visit_id ?? null,
           error: visitErr.message,
         });
       }
@@ -262,9 +293,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
@@ -278,6 +307,17 @@ router.post(
       return res.status(400).json({
         success: false,
         message: 'Prescription image file is required',
+      });
+    }
+
+    if (
+      !process.env.CLOUDINARY_CLOUD_NAME ||
+      !process.env.CLOUDINARY_API_KEY ||
+      !process.env.CLOUDINARY_API_SECRET
+    ) {
+      return res.status(500).json({
+        success: false,
+        message: 'Cloudinary storage is not configured',
       });
     }
 
@@ -301,7 +341,7 @@ router.post(
 // POST /api/v1/sync/prescriptions - Sync selected Ziska medicines for a doctor
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
-  const { prescriptions } = req.body;
+  const { prescriptions } = req.body || {};
 
   if (!Array.isArray(prescriptions) || prescriptions.length === 0) {
     return res.status(400).json({
@@ -319,6 +359,12 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
 
     for (const rx of prescriptions) {
       try {
+        if (!rx || typeof rx !== 'object') {
+          throw new Error('Prescription item must be an object');
+        }
+        if (!rx.prescription_id) {
+          throw new Error('prescription_id is required');
+        }
         if (!rx.doctor_id) {
           throw new Error('Selected doctor_id is required');
         }
@@ -334,7 +380,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           continue;
         }
 
-        const captureTimeObj = rx.capture_time ? new Date(rx.capture_time) : new Date();
+        const captureTimeObj = parseDateValue(rx.capture_time, 'capture_time') || new Date();
 
         // Save prescription header with Cloudinary URL
         await connection.execute(
@@ -349,12 +395,12 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             prescription_id: rx.prescription_id,
             mpo_id,
             doctor_id: rx.doctor_id,
-            visit_id: rx.visit_id || null,
+            visit_id: rx.visit_id ?? null,
             pharmacy_name: rx.pharmacy_name || null,
             image_url: rx.image_url || null,
             capture_time: captureTimeObj,
-            capture_lat: rx.capture_lat || null,
-            capture_lng: rx.capture_lng || null,
+            capture_lat: toNullableNumber(rx.capture_lat),
+            capture_lng: toNullableNumber(rx.capture_lng),
           },
           { autoCommit: false }
         );
@@ -362,7 +408,10 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         // Save only Ziska medicines and their quantities
         if (Array.isArray(rx.items)) {
           for (const item of rx.items) {
-            const qty = Number(item.quantity) || 1;
+            if (!item?.product_id) {
+              throw new Error('Prescription item product_id is required');
+            }
+            const qty = Math.max(1, Number(item.quantity) || 1);
 
             const itemResult = await connection.execute(
               `INSERT INTO prescription_items (
@@ -390,9 +439,9 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         await connection.commit();
         syncedIds.push(rx.prescription_id);
       } catch (rxErr) {
-        await connection.rollback();
+        await safeRollback(connection);
         failedPrescriptions.push({
-          prescription_id: rx.prescription_id,
+          prescription_id: rx?.prescription_id ?? null,
           error: rxErr.message,
         });
       }
@@ -410,9 +459,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 

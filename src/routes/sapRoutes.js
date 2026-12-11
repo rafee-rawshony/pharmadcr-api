@@ -1,14 +1,19 @@
 import express from 'express';
-import { getConnection } from '../config/db.js';
+import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// Generate realistic SAP document number (e.g., SAP-DCR-20261211-4821)
-function generateSapDocNumber(prefix) {
+// Generate realistic unique SAP document number (e.g., SAP-DCR-20261211-4821)
+function generateSapDocNumber(prefix, usedNumbers) {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const randPart = Math.floor(1000 + Math.random() * 9000);
-  return `SAP-${prefix}-${datePart}-${randPart}`;
+  let docNo;
+  do {
+    const randPart = Math.floor(1000 + Math.random() * 9000);
+    docNo = `SAP-${prefix}-${datePart}-${randPart}`;
+  } while (usedNumbers.has(docNo));
+  usedNumbers.add(docNo);
+  return docNo;
 }
 
 // POST /api/v1/sap/sync-pending - Simulate syncing pending visits & prescriptions to SAP
@@ -17,6 +22,7 @@ router.post('/sync-pending', authenticateToken, async (req, res) => {
 
   try {
     connection = await getConnection();
+    const usedDocNumbers = new Set();
 
     // 1. Find all PENDING visits
     const pendingVisits = await connection.execute(
@@ -25,7 +31,7 @@ router.post('/sync-pending', authenticateToken, async (req, res) => {
 
     const syncedVisits = [];
     for (const row of pendingVisits.rows) {
-      const sapDocNo = generateSapDocNumber('DCR');
+      const sapDocNo = generateSapDocNumber('DCR', usedDocNumbers);
 
       await connection.execute(
         `UPDATE visit_logs
@@ -47,7 +53,7 @@ router.post('/sync-pending', authenticateToken, async (req, res) => {
 
     const syncedPrescriptions = [];
     for (const row of pendingRx.rows) {
-      const sapDocNo = generateSapDocNumber('RX');
+      const sapDocNo = generateSapDocNumber('RX', usedDocNumbers);
 
       await connection.execute(
         `UPDATE prescription_captures
@@ -75,18 +81,14 @@ router.post('/sync-pending', authenticateToken, async (req, res) => {
       synced_prescriptions: syncedPrescriptions,
     });
   } catch (error) {
-    if (connection) {
-      await connection.rollback();
-    }
+    await safeRollback(connection);
     res.status(500).json({
       success: false,
       message: 'SAP synchronization failed',
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
@@ -121,9 +123,7 @@ router.get('/status', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 

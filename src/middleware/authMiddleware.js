@@ -3,12 +3,20 @@ import jwt from 'jsonwebtoken';
 // Verify JWT token from Authorization header
 export function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  const match = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+  const token = match ? match[1].trim() : null;
 
   if (!token) {
     return res.status(401).json({
       success: false,
       message: 'Access token missing',
+    });
+  }
+
+  if (!process.env.JWT_SECRET) {
+    return res.status(500).json({
+      success: false,
+      message: 'Server authentication is not configured',
     });
   }
 

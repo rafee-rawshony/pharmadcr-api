@@ -1,12 +1,32 @@
 import express from 'express';
 import oracledb from 'oracledb';
-import { getConnection } from '../config/db.js';
+import { getConnection, closeConnection } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
 const VALID_DOCTOR_TYPES = ['CORE', 'NON_CORE', 'CATEGORY_A', 'CATEGORY_B', 'CATEGORY_C'];
 const VALID_APPROVAL_STATUSES = ['PENDING', 'ACTIVE', 'REJECTED'];
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function parseOptionalDate(value, fieldName) {
+  if (value === undefined || value === null || value === '') return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid date format for ${fieldName}`);
+  }
+  return parsed;
+}
+
+function parseCoordinate(value, min, max) {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
 
 // GET /api/v1/mpo/dashboard - Summary stats and recent activity for home screen
 router.get('/dashboard', authenticateToken, async (req, res) => {
@@ -92,9 +112,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
@@ -118,24 +136,45 @@ router.post('/doctors', authenticateToken, async (req, res) => {
     chamber_lat,
     chamber_lng,
     visiting_days_hours,
-  } = req.body;
+  } = req.body || {};
 
   // Validate required fields
   if (
-    !bmdc_reg_no || !title || !full_name || !degree || !specialty ||
-    !chamber_address || chamber_lat === undefined || chamber_lng === undefined
+    !isNonEmptyString(bmdc_reg_no) || !isNonEmptyString(title) || !isNonEmptyString(full_name) ||
+    !isNonEmptyString(degree) || !isNonEmptyString(specialty) || !isNonEmptyString(chamber_address)
   ) {
     return res.status(400).json({
       success: false,
-      message: 'Required doctor fields or chamber GPS coordinates are missing',
+      message: 'Required doctor fields are missing',
     });
   }
 
-  const normalizedType = doctor_type.toUpperCase();
+  const parsedLat = parseCoordinate(chamber_lat, -90, 90);
+  const parsedLng = parseCoordinate(chamber_lng, -180, 180);
+  if (parsedLat === null || parsedLng === null) {
+    return res.status(400).json({
+      success: false,
+      message: 'Valid chamber GPS coordinates (chamber_lat, chamber_lng) are required',
+    });
+  }
+
+  const normalizedType = typeof doctor_type === 'string' ? doctor_type.trim().toUpperCase() : '';
   if (!VALID_DOCTOR_TYPES.includes(normalizedType)) {
     return res.status(400).json({
       success: false,
       message: `Invalid doctor_type. Allowed: ${VALID_DOCTOR_TYPES.join(', ')}`,
+    });
+  }
+
+  let parsedDob = null;
+  let parsedAnniversary = null;
+  try {
+    parsedDob = parseOptionalDate(dob, 'dob');
+    parsedAnniversary = parseOptionalDate(anniversary_date, 'anniversary_date');
+  } catch (dateErr) {
+    return res.status(400).json({
+      success: false,
+      message: dateErr.message,
     });
   }
 
@@ -176,15 +215,15 @@ router.post('/doctors', authenticateToken, async (req, res) => {
         degree: degree.trim(),
         specialty: specialty.trim(),
         doctor_type: normalizedType,
-        dob: dob ? new Date(dob) : null,
-        anniversary_date: anniversary_date ? new Date(anniversary_date) : null,
+        dob: parsedDob,
+        anniversary_date: parsedAnniversary,
         mobile: mobile || null,
         assistant_name: assistant_name || null,
         assistant_mobile: assistant_mobile || null,
         hospital_name: hospital_name || null,
         chamber_address: chamber_address.trim(),
-        chamber_lat: Number(chamber_lat),
-        chamber_lng: Number(chamber_lng),
+        chamber_lat: parsedLat,
+        chamber_lng: parsedLng,
         visiting_days_hours: visiting_days_hours || null,
         territory_id,
         created_by_mpo_id: mpo_id,
@@ -206,9 +245,7 @@ router.post('/doctors', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
@@ -240,16 +277,22 @@ router.get('/doctors/requests', authenticateToken, async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 
 // PATCH /api/v1/mpo/doctors/:doctorId/approval - Approve or reject a doctor request
 router.patch('/doctors/:doctorId/approval', authenticateToken, async (req, res) => {
   const doctorId = Number(req.params.doctorId);
-  const status = (req.body.approval_status || '').toUpperCase();
+  if (!Number.isInteger(doctorId) || doctorId <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid doctorId parameter',
+    });
+  }
+
+  const rawStatus = req.body?.approval_status;
+  const status = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
 
   if (!VALID_APPROVAL_STATUSES.includes(status)) {
     return res.status(400).json({
@@ -290,9 +333,7 @@ router.patch('/doctors/:doctorId/approval', authenticateToken, async (req, res) 
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 

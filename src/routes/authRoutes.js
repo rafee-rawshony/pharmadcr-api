@@ -1,18 +1,25 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { getConnection } from '../config/db.js';
+import { getConnection, closeConnection } from '../config/db.js';
 
 const router = express.Router();
 
 // POST /api/v1/auth/login
 router.post('/login', async (req, res) => {
-  const { username, password } = req.body;
+  const { username, password } = req.body || {};
 
-  if (!username || !password) {
+  if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
     return res.status(400).json({
       success: false,
       message: 'Username (Employee ID) and password are required',
+    });
+  }
+
+  if (!process.env.JWT_SECRET) {
+    return res.status(500).json({
+      success: false,
+      message: 'Server authentication is not configured',
     });
   }
 
@@ -46,7 +53,9 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    const isPasswordValid = await bcrypt.compare(password, user.PASSWORD_HASH);
+    const isPasswordValid = user.PASSWORD_HASH
+      ? await bcrypt.compare(password, user.PASSWORD_HASH)
+      : false;
     if (!isPasswordValid) {
       return res.status(401).json({
         success: false,
@@ -90,9 +99,7 @@ router.post('/login', async (req, res) => {
       error: error.message,
     });
   } finally {
-    if (connection) {
-      await connection.close();
-    }
+    await closeConnection(connection);
   }
 });
 

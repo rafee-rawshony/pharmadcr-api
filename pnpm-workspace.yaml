@@ -1,2 +1,2 @@
 allowBuilds:
-  oracledb: set this to true or false
+  oracledb: true
