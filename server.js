@@ -5,6 +5,7 @@ import { getConnection } from './src/config/db.js';
 import authRoutes from './src/routes/authRoutes.js';
 import syncRoutes from './src/routes/syncRoutes.js';
 import mpoRoutes from './src/routes/mpoRoutes.js';
+import sapRoutes from './src/routes/sapRoutes.js';
 
 dotenv.config();
 const app = express();
@@ -19,6 +20,7 @@ app.use('/uploads', express.static('uploads'));
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/sync', syncRoutes);
 app.use('/api/v1/mpo', mpoRoutes);
+app.use('/api/v1/sap', sapRoutes);
 
 // Health check route
 app.get('/api/v1/health', async (req, res) => {
