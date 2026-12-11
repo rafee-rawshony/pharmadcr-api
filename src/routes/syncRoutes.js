@@ -1,30 +1,24 @@
 import express from 'express';
 import multer from 'multer';
 import path from 'path';
-import fs from 'fs';
+import { v2 as cloudinary } from 'cloudinary';
+import dotenv from 'dotenv';
 import { getConnection } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
+dotenv.config();
 const router = express.Router();
 
-// Create upload folder if missing
-const uploadDir = 'uploads/prescriptions';
-fs.mkdirSync(uploadDir, { recursive: true });
-
-// Storage config for prescription images
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    const uniqueName = `rx-${Date.now()}-${Math.round(Math.random() * 1e6)}${ext}`;
-    cb(null, uniqueName);
-  },
+// Configure Cloudinary using environment variables
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+// Store uploaded file temporarily in memory buffer instead of local disk
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // Max 5MB
   fileFilter: (req, file, cb) => {
     const allowed = /jpeg|jpg|png|webp/;
@@ -37,6 +31,23 @@ const upload = multer({
     }
   },
 });
+
+// Helper function to stream image buffer directly to Cloudinary
+function uploadToCloudinary(fileBuffer) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: 'pharmadcr/prescriptions',
+        resource_type: 'image',
+      },
+      (error, result) => {
+        if (error) return reject(error);
+        resolve(result);
+      }
+    );
+    stream.end(fileBuffer);
+  });
+}
 
 // GET /api/v1/sync/master-data - Download initial data for offline Room DB
 router.get('/master-data', authenticateToken, async (req, res) => {
@@ -257,12 +268,12 @@ router.post('/visits', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/sync/upload-prescription-image - Upload prescription photo
+// POST /api/v1/sync/upload-prescription-image - Upload photo to Cloudinary
 router.post(
   '/upload-prescription-image',
   authenticateToken,
   upload.single('image'),
-  (req, res) => {
+  async (req, res) => {
     if (!req.file) {
       return res.status(400).json({
         success: false,
@@ -270,12 +281,20 @@ router.post(
       });
     }
 
-    const imageUrl = `/uploads/prescriptions/${req.file.filename}`;
-    res.json({
-      success: true,
-      message: 'Image uploaded successfully',
-      image_url: imageUrl,
-    });
+    try {
+      const uploadResult = await uploadToCloudinary(req.file.buffer);
+      res.json({
+        success: true,
+        message: 'Image uploaded to Cloudinary successfully',
+        image_url: uploadResult.secure_url,
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to upload image to Cloudinary',
+        error: error.message,
+      });
+    }
   }
 );
 
@@ -300,7 +319,6 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
 
     for (const rx of prescriptions) {
       try {
-        // Doctor selection is mandatory
         if (!rx.doctor_id) {
           throw new Error('Selected doctor_id is required');
         }
@@ -318,7 +336,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
 
         const captureTimeObj = rx.capture_time ? new Date(rx.capture_time) : new Date();
 
-        // Save prescription header with selected doctor
+        // Save prescription header with Cloudinary URL
         await connection.execute(
           `INSERT INTO prescription_captures (
              prescription_id, mpo_id, doctor_id, visit_id, pharmacy_name,

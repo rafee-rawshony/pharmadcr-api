@@ -13,8 +13,13 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Serve uploaded prescription images
-app.use('/uploads', express.static('uploads'));
+// Root route
+app.get('/', (req, res) => {
+  res.json({
+    status: 'OK',
+    service: 'PharmaDCR API Server',
+  });
+});
 
 // API routes
 app.use('/api/v1/auth', authRoutes);
@@ -22,19 +27,16 @@ app.use('/api/v1/sync', syncRoutes);
 app.use('/api/v1/mpo', mpoRoutes);
 app.use('/api/v1/sap', sapRoutes);
 
-// Health check route
+// Health check route (used by Render & Keep-Alive monitor)
 app.get('/api/v1/health', async (req, res) => {
   let connection;
   try {
     connection = await getConnection();
-    const result = await connection.execute(
-      `SELECT doctor_id, title, full_name, specialty FROM doctors`
-    );
+    const result = await connection.execute(`SELECT COUNT(*) AS cnt FROM doctors`);
     res.json({
       status: 'OK',
       message: 'Connected to Oracle Autonomous Database 26ai',
-      doctors_count: result.rows.length,
-      sample_doctors: result.rows,
+      doctors_count: result.rows[0].CNT,
     });
   } catch (error) {
     res.status(500).json({ status: 'ERROR', error: error.message });
