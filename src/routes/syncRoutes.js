@@ -1,8 +1,42 @@
 import express from 'express';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
 import { getConnection } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
+
+// Create upload folder if missing
+const uploadDir = 'uploads/prescriptions';
+fs.mkdirSync(uploadDir, { recursive: true });
+
+// Storage config for prescription images
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname) || '.jpg';
+    const uniqueName = `rx-${Date.now()}-${Math.round(Math.random() * 1e6)}${ext}`;
+    cb(null, uniqueName);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 }, // Max 5MB
+  fileFilter: (req, file, cb) => {
+    const allowed = /jpeg|jpg|png|webp/;
+    const isExtValid = allowed.test(path.extname(file.originalname).toLowerCase());
+    const isMimeValid = allowed.test(file.mimetype);
+    if (isExtValid && isMimeValid) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only JPG, PNG, or WEBP images are allowed'));
+    }
+  },
+});
 
 // GET /api/v1/sync/master-data - Download initial data for offline Room DB
 router.get('/master-data', authenticateToken, async (req, res) => {
@@ -25,7 +59,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { territory_id }
     );
 
-    // Fetch all active medicines
+    // Fetch all active Ziska medicines for offline search
     const productsResult = await connection.execute(
       `SELECT product_id, sap_material_code, brand_name, generic_name,
               strength_dosage, therapeutic_class
@@ -100,7 +134,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
 
     for (const visit of visits) {
       try {
-        // 1. Skip if visit_id already exists (prevents duplicate sync)
+        // Skip duplicate visit_id
         const existing = await connection.execute(
           `SELECT COUNT(*) AS cnt FROM visit_logs WHERE visit_id = :visit_id`,
           { visit_id: visit.visit_id }
@@ -115,7 +149,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
         const checkInObj = visit.check_in_time ? new Date(visit.check_in_time) : null;
         const checkOutObj = visit.check_out_time ? new Date(visit.check_out_time) : null;
 
-        // 2. Insert main visit log (autoCommit false for transaction safety)
+        // Insert main visit log
         await connection.execute(
           `INSERT INTO visit_logs (
              visit_id, mpo_id, doctor_id, plan_id, visit_date,
@@ -142,7 +176,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           { autoCommit: false }
         );
 
-        // 3. Insert detailed products & deduct sample stock
+        // Insert detailed products and deduct sample stock
         if (Array.isArray(visit.items)) {
           for (const item of visit.items) {
             const sampleQty = Number(item.sample_qty_given) || 0;
@@ -163,7 +197,6 @@ router.post('/visits', authenticateToken, async (req, res) => {
               { autoCommit: false }
             );
 
-            // Deduct sample quantity from MPO stock if given
             if (sampleQty > 0) {
               await connection.execute(
                 `UPDATE mpo_sample_stocks
@@ -180,7 +213,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // 4. Mark daily tour plan as VISITED
+        // Update tour plan status
         await connection.execute(
           `UPDATE daily_tour_plans
            SET status = 'VISITED'
@@ -195,7 +228,6 @@ router.post('/visits', authenticateToken, async (req, res) => {
           { autoCommit: false }
         );
 
-        // Commit all changes for this visit together
         await connection.commit();
         syncedIds.push(visit.visit_id);
       } catch (visitErr) {
@@ -216,6 +248,147 @@ router.post('/visits', authenticateToken, async (req, res) => {
     res.status(500).json({
       success: false,
       message: 'Failed to sync visits',
+      error: error.message,
+    });
+  } finally {
+    if (connection) {
+      await connection.close();
+    }
+  }
+});
+
+// POST /api/v1/sync/upload-prescription-image - Upload prescription photo
+router.post(
+  '/upload-prescription-image',
+  authenticateToken,
+  upload.single('image'),
+  (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        message: 'Prescription image file is required',
+      });
+    }
+
+    const imageUrl = `/uploads/prescriptions/${req.file.filename}`;
+    res.json({
+      success: true,
+      message: 'Image uploaded successfully',
+      image_url: imageUrl,
+    });
+  }
+);
+
+// POST /api/v1/sync/prescriptions - Sync selected Ziska medicines for a doctor
+router.post('/prescriptions', authenticateToken, async (req, res) => {
+  const { mpo_id } = req.user;
+  const { prescriptions } = req.body;
+
+  if (!Array.isArray(prescriptions) || prescriptions.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'Prescriptions array is required',
+    });
+  }
+
+  let connection;
+  const syncedIds = [];
+  const failedPrescriptions = [];
+
+  try {
+    connection = await getConnection();
+
+    for (const rx of prescriptions) {
+      try {
+        // Doctor selection is mandatory
+        if (!rx.doctor_id) {
+          throw new Error('Selected doctor_id is required');
+        }
+
+        // Skip duplicate prescription_id
+        const existing = await connection.execute(
+          `SELECT COUNT(*) AS cnt FROM prescription_captures WHERE prescription_id = :prescription_id`,
+          { prescription_id: rx.prescription_id }
+        );
+
+        if (existing.rows[0].CNT > 0) {
+          syncedIds.push(rx.prescription_id);
+          continue;
+        }
+
+        const captureTimeObj = rx.capture_time ? new Date(rx.capture_time) : new Date();
+
+        // Save prescription header with selected doctor
+        await connection.execute(
+          `INSERT INTO prescription_captures (
+             prescription_id, mpo_id, doctor_id, visit_id, pharmacy_name,
+             image_url, capture_time, capture_lat, capture_lng, sap_sync_status
+           ) VALUES (
+             :prescription_id, :mpo_id, :doctor_id, :visit_id, :pharmacy_name,
+             :image_url, :capture_time, :capture_lat, :capture_lng, 'PENDING'
+           )`,
+          {
+            prescription_id: rx.prescription_id,
+            mpo_id,
+            doctor_id: rx.doctor_id,
+            visit_id: rx.visit_id || null,
+            pharmacy_name: rx.pharmacy_name || null,
+            image_url: rx.image_url || null,
+            capture_time: captureTimeObj,
+            capture_lat: rx.capture_lat || null,
+            capture_lng: rx.capture_lng || null,
+          },
+          { autoCommit: false }
+        );
+
+        // Save only Ziska medicines and their quantities
+        if (Array.isArray(rx.items)) {
+          for (const item of rx.items) {
+            const qty = Number(item.quantity) || 1;
+
+            const itemResult = await connection.execute(
+              `INSERT INTO prescription_items (
+                 prescription_id, product_id, medicine_name, quantity, is_own_product
+               )
+               SELECT :prescription_id, product_id,
+                      TRIM(brand_name || ' ' || NVL(strength_dosage, '')),
+                      :quantity, 1
+               FROM products
+               WHERE product_id = :product_id`,
+              {
+                prescription_id: rx.prescription_id,
+                quantity: qty,
+                product_id: item.product_id,
+              },
+              { autoCommit: false }
+            );
+
+            if (itemResult.rowsAffected === 0) {
+              throw new Error(`Ziska product_id ${item.product_id} not found`);
+            }
+          }
+        }
+
+        await connection.commit();
+        syncedIds.push(rx.prescription_id);
+      } catch (rxErr) {
+        await connection.rollback();
+        failedPrescriptions.push({
+          prescription_id: rx.prescription_id,
+          error: rxErr.message,
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      synced_prescription_ids: syncedIds,
+      failed_prescriptions: failedPrescriptions,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to sync prescriptions',
       error: error.message,
     });
   } finally {
