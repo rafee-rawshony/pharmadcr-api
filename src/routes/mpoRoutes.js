@@ -36,7 +36,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
   try {
     connection = await getConnection();
 
-    // Fetch today's counts and remaining sample stock
+    // Fetch today's counts, remaining sample stock, and remaining gift stock
     const summaryResult = await connection.execute(
       `SELECT
          (SELECT COUNT(*) FROM daily_tour_plans
@@ -49,28 +49,44 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
           FROM prescription_items pi
           JOIN prescription_captures pc ON pi.prescription_id = pc.prescription_id
           WHERE pc.mpo_id = :mpo_id
-            AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS today_ziska_meds_count,
+            AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS today_brand_meds_count,
          (SELECT NVL(SUM(available_qty), 0) FROM mpo_sample_stocks
-          WHERE mpo_id = :mpo_id) AS total_sample_stock
+          WHERE mpo_id = :mpo_id) AS total_sample_stock,
+         (SELECT NVL(SUM(vgi.qty_given), 0)
+          FROM visit_gift_items vgi
+          JOIN visit_logs vl ON vgi.visit_id = vl.visit_id
+          WHERE vl.mpo_id = :mpo_id
+            AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS today_gifts_given,
+         (SELECT NVL(SUM(available_qty), 0) FROM mpo_gift_stocks
+          WHERE mpo_id = :mpo_id) AS total_gift_stock
        FROM dual`,
       { mpo_id }
     );
 
-    // Fetch last 5 doctor visits
+    // Fetch last 5 doctor visits including distributed gift items and gift photo
     const recentVisitsResult = await connection.execute(
       `SELECT v.visit_id,
               TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS visit_date,
               v.check_in_time,
               v.distance_meters,
               v.remarks,
+              v.gift_image_url,
               v.sap_sync_status,
               v.sap_doc_number,
               d.title,
               d.full_name AS doctor_name,
-              d.specialty
+              d.specialty,
+              NVL(SUM(vgi.qty_given), 0) AS gifts_qty_given,
+              LISTAGG(pi.gift_name || ' (x' || vgi.qty_given || ')', ', ')
+                WITHIN GROUP (ORDER BY vgi.visit_gift_id) AS gifts_given
        FROM visit_logs v
        JOIN doctors d ON v.doctor_id = d.doctor_id
+       LEFT JOIN visit_gift_items vgi ON v.visit_id = vgi.visit_id
+       LEFT JOIN promotional_items pi ON vgi.gift_id = pi.gift_id
        WHERE v.mpo_id = :mpo_id
+       GROUP BY v.visit_id, TO_CHAR(v.visit_date, 'YYYY-MM-DD'), v.check_in_time,
+                v.distance_meters, v.remarks, v.gift_image_url, v.sap_sync_status,
+                v.sap_doc_number, d.title, d.full_name, d.specialty, v.created_at
        ORDER BY v.created_at DESC
        FETCH FIRST 5 ROWS ONLY`,
       { mpo_id }
@@ -86,8 +102,8 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
               pc.sap_doc_number,
               d.title,
               d.full_name AS doctor_name,
-              COUNT(pi.rx_item_id) AS ziska_meds_count,
-              LISTAGG(pi.medicine_name, ', ') WITHIN GROUP (ORDER BY pi.rx_item_id) AS ziska_medicines
+              COUNT(pi.rx_item_id) AS brand_meds_count,
+              LISTAGG(pi.medicine_name, ', ') WITHIN GROUP (ORDER BY pi.rx_item_id) AS brand_medicines
        FROM prescription_captures pc
        JOIN doctors d ON pc.doctor_id = d.doctor_id
        LEFT JOIN prescription_items pi ON pc.prescription_id = pi.prescription_id
@@ -116,7 +132,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/mpo/doctors - Submit a new doctor request (PENDING approval)
+// POST /api/v1/mpo/doctors - Submit a new doctor request with chamber nameplate photo
 router.post('/doctors', authenticateToken, async (req, res) => {
   const { mpo_id, territory_id } = req.user;
   const {
@@ -136,6 +152,7 @@ router.post('/doctors', authenticateToken, async (req, res) => {
     chamber_lat,
     chamber_lng,
     visiting_days_hours,
+    nameplate_image_url,
   } = req.body || {};
 
   // Validate required fields
@@ -146,6 +163,13 @@ router.post('/doctors', authenticateToken, async (req, res) => {
     return res.status(400).json({
       success: false,
       message: 'Required doctor fields are missing',
+    });
+  }
+
+  if (!isNonEmptyString(nameplate_image_url)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Doctor chamber nameplate photo (nameplate_image_url) is required',
     });
   }
 
@@ -201,12 +225,14 @@ router.post('/doctors', authenticateToken, async (req, res) => {
          bmdc_reg_no, title, full_name, degree, specialty, doctor_type,
          dob, anniversary_date, mobile, assistant_name, assistant_mobile,
          hospital_name, chamber_address, chamber_lat, chamber_lng,
-         visiting_days_hours, territory_id, approval_status, created_by_mpo_id
+         visiting_days_hours, nameplate_image_url, territory_id,
+         approval_status, created_by_mpo_id
        ) VALUES (
          :bmdc_reg_no, :title, :full_name, :degree, :specialty, :doctor_type,
          :dob, :anniversary_date, :mobile, :assistant_name, :assistant_mobile,
          :hospital_name, :chamber_address, :chamber_lat, :chamber_lng,
-         :visiting_days_hours, :territory_id, 'PENDING', :created_by_mpo_id
+         :visiting_days_hours, :nameplate_image_url, :territory_id,
+         'PENDING', :created_by_mpo_id
        ) RETURNING doctor_id INTO :out_doctor_id`,
       {
         bmdc_reg_no: bmdc_reg_no.trim(),
@@ -225,6 +251,7 @@ router.post('/doctors', authenticateToken, async (req, res) => {
         chamber_lat: parsedLat,
         chamber_lng: parsedLng,
         visiting_days_hours: visiting_days_hours || null,
+        nameplate_image_url: nameplate_image_url.trim(),
         territory_id,
         created_by_mpo_id: mpo_id,
         out_doctor_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
@@ -259,7 +286,8 @@ router.get('/doctors/requests', authenticateToken, async (req, res) => {
 
     const result = await connection.execute(
       `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
-              doctor_type, chamber_address, approval_status, created_at
+              doctor_type, chamber_address, nameplate_image_url,
+              approval_status, created_at
        FROM doctors
        WHERE created_by_mpo_id = :mpo_id
        ORDER BY created_at DESC`,
@@ -334,6 +362,120 @@ router.patch(
       res.status(500).json({
         success: false,
         message: 'Failed to update doctor status',
+        error: error.message,
+      });
+    } finally {
+      await closeConnection(connection);
+    }
+  }
+);
+
+// GET /api/v1/mpo/reports/gifts - Manager & Admin report of gift items distributed by MPOs
+router.get(
+  '/reports/gifts',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  async (req, res) => {
+    const rawMpoId = req.query?.mpo_id;
+    let filterMpoId = null;
+
+    if (rawMpoId !== undefined && rawMpoId !== '') {
+      const parsed = Number(rawMpoId);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid mpo_id query parameter',
+        });
+      }
+      filterMpoId = parsed;
+    }
+
+    let connection;
+    try {
+      connection = await getConnection();
+
+      // 1. Overall gift summary per MPO
+      const mpoSummaryResult = await connection.execute(
+        `SELECT u.mpo_id,
+                u.sap_employee_code AS username,
+                u.full_name AS mpo_name,
+                t.territory_name,
+                NVL((SELECT SUM(vgi.qty_given)
+                     FROM visit_gift_items vgi
+                     JOIN visit_logs vl ON vgi.visit_id = vl.visit_id
+                     WHERE vl.mpo_id = u.mpo_id), 0) AS total_gifts_distributed,
+                NVL((SELECT SUM(gs.available_qty)
+                     FROM mpo_gift_stocks gs
+                     WHERE gs.mpo_id = u.mpo_id), 0) AS remaining_gift_stock
+         FROM mpo_users u
+         LEFT JOIN territories t ON u.territory_id = t.territory_id
+         WHERE u.role = 'MPO'
+           AND (:filter_mpo_id IS NULL OR u.mpo_id = :filter_mpo_id)
+         ORDER BY u.mpo_id ASC`,
+        { filter_mpo_id: { val: filterMpoId, type: oracledb.NUMBER } }
+      );
+
+      // 2. Item-wise breakdown per MPO
+      const itemBreakdownResult = await connection.execute(
+        `SELECT u.mpo_id,
+                u.sap_employee_code AS username,
+                u.full_name AS mpo_name,
+                g.gift_id,
+                g.gift_code,
+                g.gift_name,
+                NVL(SUM(vgi.qty_given), 0) AS total_given,
+                NVL(MAX(gs.available_qty), 0) AS remaining_stock
+         FROM mpo_users u
+         CROSS JOIN promotional_items g
+         LEFT JOIN visit_logs vl ON vl.mpo_id = u.mpo_id
+         LEFT JOIN visit_gift_items vgi ON vgi.visit_id = vl.visit_id AND vgi.gift_id = g.gift_id
+         LEFT JOIN mpo_gift_stocks gs ON gs.mpo_id = u.mpo_id AND gs.gift_id = g.gift_id
+         WHERE u.role = 'MPO'
+           AND g.is_active = 1
+           AND (:filter_mpo_id IS NULL OR u.mpo_id = :filter_mpo_id)
+         GROUP BY u.mpo_id, u.sap_employee_code, u.full_name, g.gift_id, g.gift_code, g.gift_name
+         ORDER BY u.mpo_id ASC, g.gift_id ASC`,
+        { filter_mpo_id: { val: filterMpoId, type: oracledb.NUMBER } }
+      );
+
+      // 3. Visit-by-visit gift distribution logs with doctor & photo URL
+      const distributionsResult = await connection.execute(
+        `SELECT v.visit_id,
+                TO_CHAR(v.visit_date, 'YYYY-MM-DD') AS visit_date,
+                u.mpo_id,
+                u.sap_employee_code AS username,
+                u.full_name AS mpo_name,
+                d.doctor_id,
+                d.title || ' ' || d.full_name AS doctor_name,
+                d.specialty,
+                v.gift_image_url,
+                SUM(vgi.qty_given) AS total_qty,
+                LISTAGG(g.gift_name || ' (x' || vgi.qty_given || ')', ', ')
+                  WITHIN GROUP (ORDER BY vgi.visit_gift_id) AS items_detail
+         FROM visit_logs v
+         JOIN visit_gift_items vgi ON v.visit_id = vgi.visit_id
+         JOIN promotional_items g ON vgi.gift_id = g.gift_id
+         JOIN mpo_users u ON v.mpo_id = u.mpo_id
+         JOIN doctors d ON v.doctor_id = d.doctor_id
+         WHERE (:filter_mpo_id IS NULL OR v.mpo_id = :filter_mpo_id)
+         GROUP BY v.visit_id, TO_CHAR(v.visit_date, 'YYYY-MM-DD'), u.mpo_id,
+                  u.sap_employee_code, u.full_name, d.doctor_id, d.title,
+                  d.full_name, d.specialty, v.gift_image_url, v.created_at
+         ORDER BY v.created_at DESC
+         FETCH FIRST 50 ROWS ONLY`,
+        { filter_mpo_id: { val: filterMpoId, type: oracledb.NUMBER } }
+      );
+
+      res.json({
+        success: true,
+        mpo_summary: mpoSummaryResult.rows,
+        item_breakdown: itemBreakdownResult.rows,
+        recent_distributions: distributionsResult.rows,
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to load gift distribution report',
         error: error.message,
       });
     } finally {

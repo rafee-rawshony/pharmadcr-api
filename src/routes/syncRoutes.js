@@ -15,6 +15,12 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+const IMAGE_FOLDERS = {
+  prescription: 'pharmadcr/prescriptions',
+  gift: 'pharmadcr/gifts',
+  nameplate: 'pharmadcr/nameplates',
+};
+
 function parseDateValue(value, fieldName, required = false) {
   if (value === undefined || value === null || value === '') {
     if (required) throw new Error(`${fieldName} is required`);
@@ -31,6 +37,10 @@ function toNullableNumber(value) {
   if (value === undefined || value === null || value === '') return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 // Store uploaded file temporarily in memory buffer instead of local disk
@@ -53,11 +63,11 @@ const upload = multer({
 });
 
 // Helper function to stream image buffer directly to Cloudinary
-function uploadToCloudinary(fileBuffer) {
+function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
       {
-        folder: 'pharmadcr/prescriptions',
+        folder: folderName,
         resource_type: 'image',
       },
       (error, result) => {
@@ -82,7 +92,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
               doctor_type, mobile, assistant_name, assistant_mobile,
               hospital_name, chamber_address, chamber_lat, chamber_lng,
-              visiting_days_hours
+              visiting_days_hours, nameplate_image_url
        FROM doctors
        WHERE territory_id = :territory_id
          AND approval_status = 'ACTIVE'
@@ -90,7 +100,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { territory_id }
     );
 
-    // Fetch all active Ziska medicines for offline search
+    // Fetch all active brand medicines for offline search
     const productsResult = await connection.execute(
       `SELECT product_id, sap_material_code, brand_name, generic_name,
               strength_dosage, therapeutic_class
@@ -107,6 +117,18 @@ router.get('/master-data', authenticateToken, async (req, res) => {
        JOIN products p ON s.product_id = p.product_id
        WHERE s.mpo_id = :mpo_id
          AND p.is_active = 1`,
+      { mpo_id }
+    );
+
+    // Fetch full list of active promotional/gift items with MPO's available stock
+    const giftItemsResult = await connection.execute(
+      `SELECT g.gift_id, g.gift_code, g.gift_name, g.category, g.unit,
+              NVL(gs.available_qty, 0) AS available_qty
+       FROM promotional_items g
+       LEFT JOIN mpo_gift_stocks gs
+         ON g.gift_id = gs.gift_id AND gs.mpo_id = :mpo_id
+       WHERE g.is_active = 1
+       ORDER BY g.gift_id ASC`,
       { mpo_id }
     );
 
@@ -128,6 +150,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         doctors: doctorsResult.rows,
         products: productsResult.rows,
         sample_stocks: stockResult.rows,
+        gift_items: giftItemsResult.rows,
         today_tour_plan: tourPlanResult.rows,
       },
     });
@@ -142,7 +165,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/sync/visits - Upload offline DCR visits in batch
+// POST /api/v1/sync/visits - Upload offline DCR visits (with Samples, Gift Items & Gift Photo)
 router.post('/visits', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
   const { visits } = req.body || {};
@@ -188,16 +211,16 @@ router.post('/visits', authenticateToken, async (req, res) => {
         const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
         const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
 
-        // Insert main visit log
+        // Insert main visit log (including optional gift handover photo URL)
         await connection.execute(
           `INSERT INTO visit_logs (
              visit_id, mpo_id, doctor_id, plan_id, visit_date,
              check_in_time, check_out_time, check_in_lat, check_in_lng,
-             distance_meters, remarks, sap_sync_status
+             distance_meters, remarks, gift_image_url, sap_sync_status
            ) VALUES (
              :visit_id, :mpo_id, :doctor_id, :plan_id, :visit_date,
              :check_in_time, :check_out_time, :check_in_lat, :check_in_lng,
-             :distance_meters, :remarks, 'PENDING'
+             :distance_meters, :remarks, :gift_image_url, 'PENDING'
            )`,
           {
             visit_id: visit.visit_id,
@@ -211,11 +234,14 @@ router.post('/visits', authenticateToken, async (req, res) => {
             check_in_lng: toNullableNumber(visit.check_in_lng),
             distance_meters: toNullableNumber(visit.distance_meters),
             remarks: visit.remarks || null,
+            gift_image_url: isNonEmptyString(visit.gift_image_url)
+              ? visit.gift_image_url.trim()
+              : null,
           },
           { autoCommit: false }
         );
 
-        // Insert detailed products and deduct sample stock
+        // 1. Insert detailed products and deduct sample stock
         if (Array.isArray(visit.items)) {
           for (const item of visit.items) {
             if (!item?.product_id) {
@@ -255,7 +281,53 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // Update tour plan status
+        // 2. Insert selected promotional/gift items (ignore blank or 0-qty items)
+        if (Array.isArray(visit.gift_items)) {
+          for (const gift of visit.gift_items) {
+            if (!gift || typeof gift !== 'object') continue;
+
+            const qtyGiven = Number(gift.qty_given);
+            if (!Number.isFinite(qtyGiven) || qtyGiven <= 0) {
+              continue; // Skip items left blank or 0 by MPO
+            }
+
+            const giftId = Number(gift.gift_id);
+            if (!Number.isInteger(giftId) || giftId <= 0) {
+              throw new Error('Valid gift_id is required when qty_given > 0');
+            }
+
+            const wholeQty = Math.floor(qtyGiven);
+
+            await connection.execute(
+              `INSERT INTO visit_gift_items (
+                 visit_id, gift_id, qty_given
+               ) VALUES (
+                 :visit_id, :gift_id, :qty_given
+               )`,
+              {
+                visit_id: visit.visit_id,
+                gift_id: giftId,
+                qty_given: wholeQty,
+              },
+              { autoCommit: false }
+            );
+
+            await connection.execute(
+              `UPDATE mpo_gift_stocks
+               SET available_qty = GREATEST(0, available_qty - :qty),
+                   updated_at = SYSTIMESTAMP
+               WHERE mpo_id = :mpo_id AND gift_id = :gift_id`,
+              {
+                qty: wholeQty,
+                mpo_id,
+                gift_id: giftId,
+              },
+              { autoCommit: false }
+            );
+          }
+        }
+
+        // 3. Update tour plan status
         await connection.execute(
           `UPDATE daily_tour_plans
            SET status = 'VISITED'
@@ -297,48 +369,58 @@ router.post('/visits', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/sync/upload-prescription-image - Upload photo to Cloudinary
-router.post(
-  '/upload-prescription-image',
-  authenticateToken,
-  upload.single('image'),
-  async (req, res) => {
-    if (!req.file) {
-      return res.status(400).json({
-        success: false,
-        message: 'Prescription image file is required',
-      });
-    }
-
-    if (
-      !process.env.CLOUDINARY_CLOUD_NAME ||
-      !process.env.CLOUDINARY_API_KEY ||
-      !process.env.CLOUDINARY_API_SECRET
-    ) {
-      return res.status(500).json({
-        success: false,
-        message: 'Cloudinary storage is not configured',
-      });
-    }
-
-    try {
-      const uploadResult = await uploadToCloudinary(req.file.buffer);
-      res.json({
-        success: true,
-        message: 'Image uploaded to Cloudinary successfully',
-        image_url: uploadResult.secure_url,
-      });
-    } catch (error) {
-      res.status(500).json({
-        success: false,
-        message: 'Failed to upload image to Cloudinary',
-        error: error.message,
-      });
-    }
+// Shared image upload handler for prescriptions, gift handovers, and doctor nameplates
+async function handleImageUpload(req, res, forcedType = null) {
+  if (!req.file) {
+    return res.status(400).json({
+      success: false,
+      message: 'Image file is required',
+    });
   }
+
+  if (
+    !process.env.CLOUDINARY_CLOUD_NAME ||
+    !process.env.CLOUDINARY_API_KEY ||
+    !process.env.CLOUDINARY_API_SECRET
+  ) {
+    return res.status(500).json({
+      success: false,
+      message: 'Cloudinary storage is not configured',
+    });
+  }
+
+  const rawType = forcedType || req.body?.type || req.query?.type || 'prescription';
+  const imageType = typeof rawType === 'string' ? rawType.trim().toLowerCase() : 'prescription';
+  const targetFolder = IMAGE_FOLDERS[imageType] || 'pharmadcr/uploads';
+
+  try {
+    const uploadResult = await uploadToCloudinary(req.file.buffer, targetFolder);
+    res.json({
+      success: true,
+      type: imageType,
+      message: 'Image uploaded to Cloudinary successfully',
+      image_url: uploadResult.secure_url,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Failed to upload image to Cloudinary',
+      error: error.message,
+    });
+  }
+}
+
+// POST /api/v1/sync/upload-image - Upload prescription, gift, or doctor nameplate photo
+router.post('/upload-image', authenticateToken, upload.single('image'), (req, res) =>
+  handleImageUpload(req, res)
 );
 
-// POST /api/v1/sync/prescriptions - Sync selected Ziska medicines for a doctor
+// POST /api/v1/sync/upload-prescription-image - Backward-compatible prescription photo upload
+router.post('/upload-prescription-image', authenticateToken, upload.single('image'), (req, res) =>
+  handleImageUpload(req, res, 'prescription')
+);
+
+// POST /api/v1/sync/prescriptions - Sync selected brand medicines for a doctor
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
   const { prescriptions } = req.body || {};
@@ -405,7 +487,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           { autoCommit: false }
         );
 
-        // Save only Ziska medicines and their quantities
+        // Save only own brand medicines and their quantities
         if (Array.isArray(rx.items)) {
           for (const item of rx.items) {
             if (!item?.product_id) {
@@ -431,7 +513,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             );
 
             if (itemResult.rowsAffected === 0) {
-              throw new Error(`Ziska product_id ${item.product_id} not found`);
+              throw new Error(`Product ID ${item.product_id} not found`);
             }
           }
         }
