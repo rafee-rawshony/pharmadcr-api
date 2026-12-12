@@ -1,7 +1,7 @@
 import express from 'express';
 import oracledb from 'oracledb';
 import { getConnection, closeConnection } from '../config/db.js';
-import { authenticateToken } from '../middleware/authMiddleware.js';
+import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
@@ -76,7 +76,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch last 5 prescriptions with Ziska medicine names and count
+    // Fetch last 5 prescriptions with medicine names and count
     const recentRxResult = await connection.execute(
       `SELECT pc.prescription_id,
               pc.pharmacy_name,
@@ -281,60 +281,65 @@ router.get('/doctors/requests', authenticateToken, async (req, res) => {
   }
 });
 
-// PATCH /api/v1/mpo/doctors/:doctorId/approval - Approve or reject a doctor request
-router.patch('/doctors/:doctorId/approval', authenticateToken, async (req, res) => {
-  const doctorId = Number(req.params.doctorId);
-  if (!Number.isInteger(doctorId) || doctorId <= 0) {
-    return res.status(400).json({
-      success: false,
-      message: 'Invalid doctorId parameter',
-    });
-  }
-
-  const rawStatus = req.body?.approval_status;
-  const status = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
-
-  if (!VALID_APPROVAL_STATUSES.includes(status)) {
-    return res.status(400).json({
-      success: false,
-      message: `Invalid approval_status. Allowed: ${VALID_APPROVAL_STATUSES.join(', ')}`,
-    });
-  }
-
-  let connection;
-  try {
-    connection = await getConnection();
-
-    const result = await connection.execute(
-      `UPDATE doctors
-       SET approval_status = :status, updated_at = SYSTIMESTAMP
-       WHERE doctor_id = :doctor_id`,
-      { status, doctor_id: doctorId },
-      { autoCommit: true }
-    );
-
-    if (result.rowsAffected === 0) {
-      return res.status(404).json({
+// PATCH /api/v1/mpo/doctors/:doctorId/approval - Approve or reject a doctor request (MANAGER or ADMIN only)
+router.patch(
+  '/doctors/:doctorId/approval',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  async (req, res) => {
+    const doctorId = Number(req.params.doctorId);
+    if (!Number.isInteger(doctorId) || doctorId <= 0) {
+      return res.status(400).json({
         success: false,
-        message: 'Doctor not found',
+        message: 'Invalid doctorId parameter',
       });
     }
 
-    res.json({
-      success: true,
-      message: `Doctor status updated to ${status}`,
-      doctor_id: doctorId,
-      approval_status: status,
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: 'Failed to update doctor status',
-      error: error.message,
-    });
-  } finally {
-    await closeConnection(connection);
+    const rawStatus = req.body?.approval_status;
+    const status = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
+
+    if (!VALID_APPROVAL_STATUSES.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid approval_status. Allowed: ${VALID_APPROVAL_STATUSES.join(', ')}`,
+      });
+    }
+
+    let connection;
+    try {
+      connection = await getConnection();
+
+      const result = await connection.execute(
+        `UPDATE doctors
+         SET approval_status = :status, updated_at = SYSTIMESTAMP
+         WHERE doctor_id = :doctor_id`,
+        { status, doctor_id: doctorId },
+        { autoCommit: true }
+      );
+
+      if (result.rowsAffected === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'Doctor not found',
+        });
+      }
+
+      res.json({
+        success: true,
+        message: `Doctor status updated to ${status}`,
+        doctor_id: doctorId,
+        approval_status: status,
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to update doctor status',
+        error: error.message,
+      });
+    } finally {
+      await closeConnection(connection);
+    }
   }
-});
+);
 
 export default router;

@@ -33,3 +33,22 @@ export function authenticateToken(req, res, next) {
     next();
   });
 }
+
+// Restrict route access to specific user roles (e.g., ADMIN, MANAGER, MPO)
+export function authorizeRoles(...allowedRoles) {
+  const normalizedRoles = allowedRoles.map((role) => role.trim().toUpperCase());
+
+  return (req, res, next) => {
+    const currentRole =
+      typeof req.user?.role === 'string' ? req.user.role.trim().toUpperCase() : '';
+
+    if (!currentRole || !normalizedRoles.includes(currentRole)) {
+      return res.status(403).json({
+        success: false,
+        message: `Access denied. Required role: ${normalizedRoles.join(' or ')}`,
+      });
+    }
+
+    next();
+  };
+}
