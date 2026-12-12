@@ -15,12 +15,14 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+// Cloudinary folder mapping by image category
 const IMAGE_FOLDERS = {
   prescription: 'pharmadcr/prescriptions',
   gift: 'pharmadcr/gifts',
   nameplate: 'pharmadcr/nameplates',
 };
 
+// Helper: Parse date strings safely
 function parseDateValue(value, fieldName, required = false) {
   if (value === undefined || value === null || value === '') {
     if (required) throw new Error(`${fieldName} is required`);
@@ -33,20 +35,22 @@ function parseDateValue(value, fieldName, required = false) {
   return parsed;
 }
 
+// Helper: Convert optional numeric fields cleanly
 function toNullableNumber(value) {
   if (value === undefined || value === null || value === '') return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
 }
 
+// Helper: Validate non-empty strings
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-// Store uploaded file temporarily in memory buffer instead of local disk
+// Store uploaded file temporarily in memory buffer (max 5MB, JPG/PNG/WEBP only)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // Max 5MB
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     const allowedExt = /^\.(jpeg|jpg|png|webp)$/;
     const allowedMime = /^image\/(jpeg|jpg|png|webp)$/;
@@ -62,7 +66,7 @@ const upload = multer({
   },
 });
 
-// Helper function to stream image buffer directly to Cloudinary
+// Helper: Stream image buffer directly to Cloudinary
 function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
@@ -79,7 +83,11 @@ function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') 
   });
 }
 
-// GET /api/v1/sync/master-data - Download initial data for offline Room DB
+// ============================================================================
+// 1. GET /api/v1/sync/master-data
+//    Download doctors, products, stocks, gifts, assigned chamber calls, and
+//    pending new-doctor discovery tasks for offline Room DB
+// ============================================================================
 router.get('/master-data', authenticateToken, async (req, res) => {
   const { mpo_id, territory_id } = req.user;
   let connection;
@@ -87,7 +95,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
   try {
     connection = await getConnection();
 
-    // Fetch active doctors in MPO's territory
+    // Fetch active doctors/chambers in MPO's assigned territory
     const doctorsResult = await connection.execute(
       `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
               doctor_type, mobile, assistant_name, assistant_mobile,
@@ -100,7 +108,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { territory_id }
     );
 
-    // Fetch all active brand medicines for offline search
+    // Fetch all active medicines for offline search
     const productsResult = await connection.execute(
       `SELECT product_id, sap_material_code, brand_name, generic_name,
               strength_dosage, therapeutic_class
@@ -120,7 +128,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch full list of active promotional/gift items with MPO's available stock
+    // Fetch all active promotional/gift items along with MPO's available stock
     const giftItemsResult = await connection.execute(
       `SELECT g.gift_id, g.gift_code, g.gift_name, g.category, g.unit,
               NVL(gs.available_qty, 0) AS available_qty
@@ -132,14 +140,28 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch today's tour plan
+    // Fetch today's assigned chamber calls (including chamber GPS for verification)
     const tourPlanResult = await connection.execute(
       `SELECT tp.plan_id, tp.doctor_id, TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-              tp.status, d.title, d.full_name, d.specialty, d.chamber_address
+              tp.status, tp.call_notes, d.title, d.full_name, d.specialty,
+              d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng
        FROM daily_tour_plans tp
        JOIN doctors d ON tp.doctor_id = d.doctor_id
        WHERE tp.mpo_id = :mpo_id
          AND TRUNC(tp.planned_date) = TRUNC(SYSDATE)`,
+      { mpo_id }
+    );
+
+    // Fetch pending tasks assigned by Manager to discover & add new chambers/doctors
+    const doctorTasksResult = await connection.execute(
+      `SELECT dt.task_id, dt.target_location, dt.doctor_name_hint, dt.instructions,
+              TO_CHAR(dt.due_date, 'YYYY-MM-DD') AS due_date, dt.status,
+              mgr.full_name AS assigned_by_manager
+       FROM doctor_discovery_tasks dt
+       JOIN mpo_users mgr ON dt.manager_id = mgr.mpo_id
+       WHERE dt.mpo_id = :mpo_id
+         AND dt.status = 'PENDING'
+       ORDER BY dt.due_date ASC NULLS LAST, dt.created_at DESC`,
       { mpo_id }
     );
 
@@ -152,6 +174,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         sample_stocks: stockResult.rows,
         gift_items: giftItemsResult.rows,
         today_tour_plan: tourPlanResult.rows,
+        doctor_tasks: doctorTasksResult.rows,
       },
     });
   } catch (error) {
@@ -165,7 +188,10 @@ router.get('/master-data', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/sync/visits - Upload offline DCR visits (with Samples, Gift Items & Gift Photo)
+// ============================================================================
+// 2. POST /api/v1/sync/visits
+//    Upload offline DCR visits in batch with GPS check-in, Samples, Gifts & Photo
+// ============================================================================
 router.post('/visits', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
   const { visits } = req.body || {};
@@ -196,7 +222,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           throw new Error('doctor_id is required');
         }
 
-        // Skip duplicate visit_id
+        // Idempotency check: Skip if visit_id was already synced
         const existing = await connection.execute(
           `SELECT COUNT(*) AS cnt FROM visit_logs WHERE visit_id = :visit_id`,
           { visit_id: visit.visit_id }
@@ -211,7 +237,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
         const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
         const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
 
-        // Insert main visit log (including optional gift handover photo URL)
+        // Insert main visit log with GPS coordinates and optional gift handover photo
         await connection.execute(
           `INSERT INTO visit_logs (
              visit_id, mpo_id, doctor_id, plan_id, visit_date,
@@ -241,7 +267,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           { autoCommit: false }
         );
 
-        // 1. Insert detailed products and deduct sample stock
+        // Insert detailed medicines and deduct sample stock
         if (Array.isArray(visit.items)) {
           for (const item of visit.items) {
             if (!item?.product_id) {
@@ -281,7 +307,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // 2. Insert selected promotional/gift items (ignore blank or 0-qty items)
+        // Insert selected promotional/gift items (ignore blank or 0-qty items)
         if (Array.isArray(visit.gift_items)) {
           for (const gift of visit.gift_items) {
             if (!gift || typeof gift !== 'object') continue;
@@ -327,7 +353,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // 3. Update tour plan status
+        // Mark assigned chamber call as VISITED in daily_tour_plans
         await connection.execute(
           `UPDATE daily_tour_plans
            SET status = 'VISITED'
@@ -410,17 +436,22 @@ async function handleImageUpload(req, res, forcedType = null) {
   }
 }
 
-// POST /api/v1/sync/upload-image - Upload prescription, gift, or doctor nameplate photo
+// ============================================================================
+// 3. POST /api/v1/sync/upload-image & /upload-prescription-image
+//    Upload prescription, gift handover, or doctor chamber nameplate photo
+// ============================================================================
 router.post('/upload-image', authenticateToken, upload.single('image'), (req, res) =>
   handleImageUpload(req, res)
 );
 
-// POST /api/v1/sync/upload-prescription-image - Backward-compatible prescription photo upload
 router.post('/upload-prescription-image', authenticateToken, upload.single('image'), (req, res) =>
   handleImageUpload(req, res, 'prescription')
 );
 
-// POST /api/v1/sync/prescriptions - Sync selected brand medicines for a doctor
+// ============================================================================
+// 4. POST /api/v1/sync/prescriptions
+//    Sync offline prescription captures and tagged medicines in batch
+// ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
   const { prescriptions } = req.body || {};
@@ -451,7 +482,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           throw new Error('Selected doctor_id is required');
         }
 
-        // Skip duplicate prescription_id
+        // Idempotency check: Skip duplicate prescription_id
         const existing = await connection.execute(
           `SELECT COUNT(*) AS cnt FROM prescription_captures WHERE prescription_id = :prescription_id`,
           { prescription_id: rx.prescription_id }
@@ -487,7 +518,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           { autoCommit: false }
         );
 
-        // Save only own brand medicines and their quantities
+        // Save tagged medicines and quantities
         if (Array.isArray(rx.items)) {
           for (const item of rx.items) {
             if (!item?.product_id) {

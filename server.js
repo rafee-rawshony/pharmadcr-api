@@ -6,14 +6,18 @@ import { getConnection, closeConnection, closePool } from './src/config/db.js';
 import authRoutes from './src/routes/authRoutes.js';
 import syncRoutes from './src/routes/syncRoutes.js';
 import mpoRoutes from './src/routes/mpoRoutes.js';
+import managerRoutes from './src/routes/managerRoutes.js';
 import sapRoutes from './src/routes/sapRoutes.js';
 
 const app = express();
 
+// Enable Cross-Origin Resource Sharing & JSON body parsing
 app.use(cors());
 app.use(express.json());
 
-// Root route
+// ============================================================================
+// Root Status Route
+// ============================================================================
 app.get('/', (req, res) => {
   res.json({
     status: 'OK',
@@ -21,13 +25,18 @@ app.get('/', (req, res) => {
   });
 });
 
-// API routes
-app.use('/api/v1/auth', authRoutes);
-app.use('/api/v1/sync', syncRoutes);
-app.use('/api/v1/mpo', mpoRoutes);
-app.use('/api/v1/sap', sapRoutes);
+// ============================================================================
+// Versioned REST API Routes
+// ============================================================================
+app.use('/api/v1/auth', authRoutes);       // Login, Password Change & Admin User Management
+app.use('/api/v1/sync', syncRoutes);       // Offline-First Master Data, Visits, Gifts & Image Sync
+app.use('/api/v1/mpo', mpoRoutes);         // MPO Dashboard, Doctor Requests, Approvals & Gift Reports
+app.use('/api/v1/manager', managerRoutes); // Manager Team MPOs, Area Assignment, Call Allocation & Tasks
+app.use('/api/v1/sap', sapRoutes);         // ERP / SAP Integration Sync Endpoints
 
-// Health check route (used by Render & Keep-Alive monitor)
+// ============================================================================
+// Health Check Route (Used by Render & UptimeRobot Keep-Alive Monitor)
+// ============================================================================
 app.get('/api/v1/health', async (req, res) => {
   let connection;
   try {
@@ -45,7 +54,9 @@ app.get('/api/v1/health', async (req, res) => {
   }
 });
 
-// 404 handler for unknown routes
+// ============================================================================
+// 404 Handler for Unknown Routes
+// ============================================================================
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -53,7 +64,9 @@ app.use((req, res) => {
   });
 });
 
-// Global JSON error handler (Multer, malformed JSON, unexpected errors)
+// ============================================================================
+// Global JSON Error Handler (Multer Uploads, Malformed JSON & Server Errors)
+// ============================================================================
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     const message =
@@ -77,6 +90,9 @@ app.use((err, req, res, next) => {
   });
 });
 
+// ============================================================================
+// Start HTTP Server & Handle Graceful Shutdown
+// ============================================================================
 const PORT = process.env.PORT || 5000;
 const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
