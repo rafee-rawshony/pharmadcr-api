@@ -8,6 +8,8 @@ import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
+const VALID_VISIT_SHIFTS = ['MORNING', 'EVENING'];
+
 // Configure Cloudinary using environment variables
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -45,6 +47,18 @@ function toNullableNumber(value) {
 // Helper: Validate non-empty strings
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+// Helper: Normalize and validate optional visit_shift ('MORNING' | 'EVENING')
+function parseVisitShift(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
+    return null;
+  }
+  const normalized = String(value).trim().toUpperCase();
+  if (!VALID_VISIT_SHIFTS.includes(normalized)) {
+    throw new Error(`Invalid visit_shift. Allowed values: ${VALID_VISIT_SHIFTS.join(', ')}`);
+  }
+  return normalized;
 }
 
 // Store uploaded file temporarily in memory buffer (max 5MB, JPG/PNG/WEBP only)
@@ -190,7 +204,8 @@ router.get('/master-data', authenticateToken, async (req, res) => {
 
 // ============================================================================
 // 2. POST /api/v1/sync/visits
-//    Upload offline DCR visits in batch with GPS check-in, Samples, Gifts & Photo
+//    Upload offline DCR visits in batch with visit_shift (MORNING/EVENING),
+//    GPS check-in, Samples, Gifts & Photo
 // ============================================================================
 router.post('/visits', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
@@ -234,17 +249,18 @@ router.post('/visits', authenticateToken, async (req, res) => {
         }
 
         const visitDateObj = parseDateValue(visit.visit_date, 'visit_date', true);
+        const visitShift = parseVisitShift(visit.visit_shift);
         const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
         const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
 
-        // Insert main visit log with GPS coordinates and optional gift handover photo
+        // Insert main visit log with visit_shift, GPS coordinates, and gift handover photo
         await connection.execute(
           `INSERT INTO visit_logs (
-             visit_id, mpo_id, doctor_id, plan_id, visit_date,
+             visit_id, mpo_id, doctor_id, plan_id, visit_date, visit_shift,
              check_in_time, check_out_time, check_in_lat, check_in_lng,
              distance_meters, remarks, gift_image_url, sap_sync_status
            ) VALUES (
-             :visit_id, :mpo_id, :doctor_id, :plan_id, :visit_date,
+             :visit_id, :mpo_id, :doctor_id, :plan_id, :visit_date, :visit_shift,
              :check_in_time, :check_out_time, :check_in_lat, :check_in_lng,
              :distance_meters, :remarks, :gift_image_url, 'PENDING'
            )`,
@@ -254,6 +270,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
             doctor_id: visit.doctor_id,
             plan_id: visit.plan_id ?? null,
             visit_date: visitDateObj,
+            visit_shift: visitShift,
             check_in_time: checkInObj,
             check_out_time: checkOutObj,
             check_in_lat: toNullableNumber(visit.check_in_lat),
@@ -451,6 +468,7 @@ router.post('/upload-prescription-image', authenticateToken, upload.single('imag
 // ============================================================================
 // 4. POST /api/v1/sync/prescriptions
 //    Sync offline prescription captures and tagged medicines in batch
+//    Requires a logged visit for the same MPO & Doctor on that day
 // ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
@@ -494,6 +512,24 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         }
 
         const captureTimeObj = parseDateValue(rx.capture_time, 'capture_time') || new Date();
+
+        // Verify that the MPO completed a visit to this Doctor today (allowing +/- 1 day for UTC offset)
+        const visitCheck = await connection.execute(
+          `SELECT COUNT(*) AS cnt
+           FROM visit_logs
+           WHERE mpo_id = :mpo_id
+             AND doctor_id = :doctor_id
+             AND TRUNC(visit_date) BETWEEN TRUNC(:capture_time) - 1 AND TRUNC(:capture_time) + 1`,
+          {
+            mpo_id,
+            doctor_id: rx.doctor_id,
+            capture_time: captureTimeObj,
+          }
+        );
+
+        if (visitCheck.rows[0].CNT === 0) {
+          throw new Error('Cannot submit prescription without a Doctor Visit logged today');
+        }
 
         // Save prescription header with Cloudinary URL
         await connection.execute(
