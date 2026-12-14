@@ -6,8 +6,8 @@ import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.
 const router = express.Router();
 const OUT_OBJ = { outFormat: oracledb.OUT_FORMAT_OBJECT };
 
-// GET /api/v1/logs (Admin & Manager audit logs with filters & pagination)
-router.get('/', authenticateToken, authorizeRoles('ADMIN', 'MANAGER'), async (req, res) => {
+// GET /api/v1/logs (Strictly ADMIN-only audit logs with filters & pagination)
+router.get('/', authenticateToken, authorizeRoles('ADMIN'), async (req, res) => {
   const { source_platform, action_type, mpo_id, territory_id, search } = req.query;
   const page = Math.max(1, Number(req.query.page || 1));
   const limit = Math.min(100, Math.max(10, Number(req.query.limit || 30)));
@@ -18,18 +18,6 @@ router.get('/', authenticateToken, authorizeRoles('ADMIN', 'MANAGER'), async (re
     conn = await getConnection();
     const conditions = ['1 = 1'];
     const filterBinds = {};
-
-    // Manager sees logs from self, subordinate MPOs, or managed territories
-    if (req.user.role === 'MANAGER') {
-      conditions.push(`(
-        l.actor_id = :mgrId
-        OR l.actor_id IN (SELECT mpo_id FROM mpo_users WHERE manager_id = :mgrId)
-        OR l.territory_id = :mgrTerritoryId
-        OR l.territory_id IN (SELECT territory_id FROM territories WHERE manager_id = :mgrId)
-      )`);
-      filterBinds.mgrId = req.user.mpo_id;
-      filterBinds.mgrTerritoryId = req.user.territory_id || -1;
-    }
 
     if (source_platform) {
       conditions.push(`l.source_platform = :sourcePlatform`);
