@@ -100,9 +100,7 @@ function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') 
 
 // ============================================================================
 // 1. GET /api/v1/sync/master-data
-//    Strict per-MPO data isolation for tour plans, stocks, gifts, and tasks.
-//    Returns territory doctors for MPO, area/team doctors for MANAGER, and
-//    all APPROVED ('ACTIVE') doctors for ADMIN.
+//    Includes LEFT JOIN territories for territory_id, territory_name & area_name
 // ============================================================================
 router.get('/master-data', authenticateToken, async (req, res) => {
   const { mpo_id, territory_id, role } = req.user;
@@ -118,8 +116,10 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         `SELECT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
                 d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
                 d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
-                d.visiting_days_hours, d.nameplate_image_url
+                d.visiting_days_hours, d.nameplate_image_url,
+                d.territory_id, t.territory_name, t.area_name
          FROM doctors d
+         LEFT JOIN territories t ON d.territory_id = t.territory_id
          WHERE d.approval_status = 'ACTIVE'
          ORDER BY d.full_name ASC`
       );
@@ -128,7 +128,8 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         `SELECT DISTINCT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
                 d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
                 d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
-                d.visiting_days_hours, d.nameplate_image_url
+                d.visiting_days_hours, d.nameplate_image_url,
+                d.territory_id, t.territory_name, t.area_name
          FROM doctors d
          LEFT JOIN territories t ON d.territory_id = t.territory_id
          LEFT JOIN mpo_users creator ON d.created_by_mpo_id = creator.mpo_id
@@ -148,17 +149,26 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       );
     } else {
       doctorsResult = await connection.execute(
-        `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
-                doctor_type, mobile, assistant_name, assistant_mobile,
-                hospital_name, chamber_address, chamber_lat, chamber_lng,
-                visiting_days_hours, nameplate_image_url
-         FROM doctors
-         WHERE territory_id = :territory_id
-           AND approval_status = 'ACTIVE'
-         ORDER BY full_name ASC`,
+        `SELECT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
+                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
+                d.visiting_days_hours, d.nameplate_image_url,
+                d.territory_id, t.territory_name, t.area_name
+         FROM doctors d
+         LEFT JOIN territories t ON d.territory_id = t.territory_id
+         WHERE d.territory_id = :territory_id
+           AND d.approval_status = 'ACTIVE'
+         ORDER BY d.full_name ASC`,
         { territory_id }
       );
     }
+
+    const doctors = doctorsResult.rows.map((row) => ({
+      ...row,
+      territory_id: row.TERRITORY_ID ?? row.territory_id ?? null,
+      territory_name: row.TERRITORY_NAME ?? row.territory_name ?? null,
+      area_name: row.AREA_NAME ?? row.area_name ?? null,
+    }));
 
     // Fetch all active medicines for offline search
     const productsResult = await connection.execute(
@@ -226,7 +236,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       success: true,
       synced_at: new Date().toISOString(),
       data: {
-        doctors: doctorsResult.rows,
+        doctors,
         products: productsResult.rows,
         sample_stocks: stockResult.rows,
         gift_items: giftItemsResult.rows,
