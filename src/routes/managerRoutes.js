@@ -2,6 +2,7 @@ import express from 'express';
 import oracledb from 'oracledb';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
+import { fetchPendingDoctors } from './doctorRoutes.js';
 
 const router = express.Router();
 
@@ -51,6 +52,117 @@ async function verifyMpoUnderManager(connection, mpoId, requester) {
 
   return { ok: true, mpo };
 }
+
+// ============================================================================
+// 0. GET /api/v1/manager/dashboard
+//    Manager & Admin summary stats, team activity, and pending doctor approvals
+// ============================================================================
+router.get(
+  '/dashboard',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  async (req, res) => {
+    const { mpo_id, role } = req.user;
+    const isAdmin = role === 'ADMIN';
+    let connection;
+
+    try {
+      connection = await getConnection();
+
+      // 1. Fetch active MPOs and their today's visit & prescription counts
+      const teamQuery = isAdmin
+        ? `SELECT u.mpo_id,
+                  u.full_name,
+                  t.territory_name,
+                  (SELECT COUNT(*)
+                   FROM visit_logs vl
+                   WHERE vl.mpo_id = u.mpo_id
+                     AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS visit_count,
+                  (SELECT COUNT(*)
+                   FROM prescription_captures pc
+                   WHERE pc.mpo_id = u.mpo_id
+                     AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS prescription_count
+           FROM mpo_users u
+           LEFT JOIN territories t ON u.territory_id = t.territory_id
+           WHERE u.role = 'MPO'
+             AND u.is_active = 1
+           ORDER BY u.full_name ASC`
+        : `SELECT u.mpo_id,
+                  u.full_name,
+                  t.territory_name,
+                  (SELECT COUNT(*)
+                   FROM visit_logs vl
+                   WHERE vl.mpo_id = u.mpo_id
+                     AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS visit_count,
+                  (SELECT COUNT(*)
+                   FROM prescription_captures pc
+                   WHERE pc.mpo_id = u.mpo_id
+                     AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS prescription_count
+           FROM mpo_users u
+           LEFT JOIN territories t ON u.territory_id = t.territory_id
+           WHERE u.role = 'MPO'
+             AND u.is_active = 1
+             AND u.manager_id = :manager_id
+           ORDER BY u.full_name ASC`;
+
+      const teamBinds = isAdmin ? {} : { manager_id: mpo_id };
+      const teamResult = await connection.execute(teamQuery, teamBinds);
+
+      let totalVisitsToday = 0;
+      let totalPrescriptionsToday = 0;
+
+      const teamActivity = teamResult.rows.map((row) => {
+        const visits = Number(row.VISIT_COUNT) || 0;
+        const prescriptions = Number(row.PRESCRIPTION_COUNT) || 0;
+        totalVisitsToday += visits;
+        totalPrescriptionsToday += prescriptions;
+
+        return {
+          mpo_id: row.MPO_ID,
+          full_name: row.FULL_NAME,
+          territory_name: row.TERRITORY_NAME || null,
+          visit_count: visits,
+          prescription_count: prescriptions,
+        };
+      });
+
+      // 2. Count pending doctor discovery tasks assigned by this manager (or all for ADMIN)
+      const tasksResult = await connection.execute(
+        isAdmin
+          ? `SELECT COUNT(*) AS cnt FROM doctor_discovery_tasks WHERE status = 'PENDING'`
+          : `SELECT COUNT(*) AS cnt FROM doctor_discovery_tasks WHERE status = 'PENDING' AND manager_id = :manager_id`,
+        isAdmin ? {} : { manager_id: mpo_id }
+      );
+      const pendingTasksCount = Number(tasksResult.rows[0]?.CNT) || 0;
+
+      // 3. Fetch pending doctor onboarding requests using shared helper
+      const pendingDoctors = await fetchPendingDoctors(connection, req.user);
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            total_mpos: teamActivity.length,
+            today_visits: totalVisitsToday,
+            today_prescriptions: totalPrescriptionsToday,
+            pending_doctors: pendingDoctors.length,
+            pending_tasks: pendingTasksCount,
+          },
+          team_activity: teamActivity,
+          pending_doctors: pendingDoctors,
+        },
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to load manager dashboard',
+        error: error.message,
+      });
+    } finally {
+      await closeConnection(connection);
+    }
+  }
+);
 
 // ============================================================================
 // 1. GET /api/v1/manager/territories
