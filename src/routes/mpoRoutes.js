@@ -1,7 +1,8 @@
 import express from 'express';
 import oracledb from 'oracledb';
-import { getConnection, closeConnection } from '../config/db.js';
+import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
+import { logActivity } from '../utils/auditLogger.js';
 
 const router = express.Router();
 
@@ -134,8 +135,9 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
 
 // POST /api/v1/mpo/doctors - Submit a new doctor request with chamber nameplate photo
 router.post('/doctors', authenticateToken, async (req, res) => {
-  const { mpo_id, territory_id } = req.user;
+  const { mpo_id, role, territory_id } = req.user;
   const {
+    task_id,
     bmdc_reg_no,
     title,
     full_name,
@@ -235,7 +237,7 @@ router.post('/doctors', authenticateToken, async (req, res) => {
          'PENDING', :created_by_mpo_id
        ) RETURNING doctor_id INTO :out_doctor_id`,
       {
-        bmdc_reg_no: bmdc_reg_no.trim(),
+        bmdc_reg_no: bmdc_reg_no.trim().toUpperCase(),
         title: title.trim(),
         full_name: full_name.trim(),
         degree: degree.trim(),
@@ -252,23 +254,90 @@ router.post('/doctors', authenticateToken, async (req, res) => {
         chamber_lng: parsedLng,
         visiting_days_hours: visiting_days_hours || null,
         nameplate_image_url: nameplate_image_url.trim(),
-        territory_id,
+        territory_id: territory_id ?? 1,
         created_by_mpo_id: mpo_id,
         out_doctor_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
       },
-      { autoCommit: true }
+      { autoCommit: false }
     );
+
+    const newDoctorId = insertResult.outBinds.out_doctor_id[0];
+
+    if (task_id) {
+      await connection.execute(
+        `UPDATE doctor_discovery_tasks
+         SET status = 'COMPLETED',
+             created_doctor_id = :doctor_id,
+             completed_at = SYSTIMESTAMP
+         WHERE task_id = :task_id
+           AND mpo_id = :mpo_id`,
+        {
+          doctor_id: newDoctorId,
+          task_id: Number(task_id),
+          mpo_id,
+        },
+        { autoCommit: false }
+      );
+    }
+
+    await logActivity({
+      conn: connection,
+      actorId: mpo_id,
+      actorRole: role,
+      sourcePlatform: 'APP',
+      actionType: 'NEW_DOCTOR_REQUEST',
+      entityType: 'DOCTOR',
+      entityId: newDoctorId,
+      territoryId: territory_id ?? 1,
+      description: `Submitted new doctor request "${title.trim()} ${full_name.trim()}" (BMDC: ${bmdc_reg_no.trim()})`,
+    });
+
+    await connection.commit();
 
     res.status(201).json({
       success: true,
       message: 'New doctor request submitted for approval',
-      doctor_id: insertResult.outBinds.out_doctor_id[0],
+      doctor_id: newDoctorId,
       approval_status: 'PENDING',
+    });
+  } catch (error) {
+    await safeRollback(connection);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to submit doctor request',
+      error: error.message,
+    });
+  } finally {
+    await closeConnection(connection);
+  }
+});
+
+// GET /api/v1/mpo/doctors - List doctors submitted by this MPO along with approval status & rejection_reason
+router.get('/doctors', authenticateToken, async (req, res) => {
+  const { mpo_id } = req.user;
+  let connection;
+
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
+              doctor_type, chamber_address, nameplate_image_url,
+              approval_status, rejection_reason,
+              TO_CHAR(created_at, 'YYYY-MM-DD') AS created_at
+       FROM doctors
+       WHERE created_by_mpo_id = :mpo_id
+       ORDER BY created_at DESC`,
+      { mpo_id }
+    );
+
+    res.json({
+      success: true,
+      doctors: result.rows,
     });
   } catch (error) {
     res.status(500).json({
       success: false,
-      message: 'Failed to submit doctor request',
+      message: 'Failed to fetch submitted doctors',
       error: error.message,
     });
   } finally {

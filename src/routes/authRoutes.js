@@ -79,6 +79,20 @@ router.post('/login', async (req, res) => {
       });
     }
 
+    // Block MPO role from logging into the Web Portal
+    const clientType = String(
+      req.body?.client_type || req.headers['x-client-type'] || 'APP'
+    )
+      .trim()
+      .toUpperCase();
+
+    if (clientType === 'WEB' && user.ROLE === 'MPO') {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied. MPO accounts can only log in from the mobile app.',
+      });
+    }
+
     // Sign JWT containing identity, role, and territory
     const token = jwt.sign(
       {
@@ -118,6 +132,37 @@ router.post('/login', async (req, res) => {
       message: 'Server error during login',
       error: error.message,
     });
+  } finally {
+    await closeConnection(connection);
+  }
+});
+
+// ============================================================================
+// 1B. GET /api/v1/auth/me
+//     Return current authenticated user profile
+// ============================================================================
+router.get('/me', authenticateToken, async (req, res) => {
+  const { mpo_id } = req.user;
+  let connection;
+  try {
+    connection = await getConnection();
+    const result = await connection.execute(
+      `SELECT u.mpo_id, u.sap_employee_code AS username, u.full_name, u.mobile,
+              u.email, u.role, u.must_change_password, u.is_active,
+              u.manager_id, u.territory_id, t.territory_name, t.area_name, t.region_name
+       FROM mpo_users u
+       LEFT JOIN territories t ON u.territory_id = t.territory_id
+       WHERE u.mpo_id = :mpo_id`,
+      { mpo_id }
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    res.json({ success: true, user: result.rows[0] });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
   } finally {
     await closeConnection(connection);
   }

@@ -5,6 +5,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import 'dotenv/config';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
+import { logActivity } from '../utils/auditLogger.js';
 
 const router = express.Router();
 
@@ -250,7 +251,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
 //    GPS check-in, Samples, Gifts & Photo
 // ============================================================================
 router.post('/visits', authenticateToken, async (req, res) => {
-  const { mpo_id } = req.user;
+  const { mpo_id, role, territory_id } = req.user;
   const { visits } = req.body || {};
 
   if (!Array.isArray(visits) || visits.length === 0) {
@@ -440,6 +441,18 @@ router.post('/visits', authenticateToken, async (req, res) => {
           );
         }
 
+        await logActivity({
+          conn: connection,
+          actorId: mpo_id,
+          actorRole: role,
+          sourcePlatform: 'APP',
+          actionType: 'DOCTOR_CALL',
+          entityType: 'DOCTOR',
+          entityId: visit.doctor_id,
+          territoryId: territory_id || null,
+          description: `Logged ${visitShift || 'CHAMBER'} visit for Doctor #${visit.doctor_id}`,
+        });
+
         await connection.commit();
         syncedIds.push(visit.visit_id);
       } catch (visitErr) {
@@ -526,7 +539,7 @@ router.post('/upload-prescription-image', authenticateToken, upload.single('imag
 //    Requires a logged visit for the same MPO & Doctor in the active tour cycle
 // ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
-  const { mpo_id } = req.user;
+  const { mpo_id, role, territory_id } = req.user;
   const { prescriptions } = req.body || {};
 
   if (!Array.isArray(prescriptions) || prescriptions.length === 0) {
@@ -618,6 +631,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         );
 
         // Save tagged medicines and quantities
+        let itemCount = 0;
         if (Array.isArray(rx.items)) {
           for (const item of rx.items) {
             if (!item?.product_id) {
@@ -645,8 +659,21 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             if (itemResult.rowsAffected === 0) {
               throw new Error(`Product ID ${item.product_id} not found`);
             }
+            itemCount += 1;
           }
         }
+
+        await logActivity({
+          conn: connection,
+          actorId: mpo_id,
+          actorRole: role,
+          sourcePlatform: 'APP',
+          actionType: 'PRESCRIPTION_SUBMITTED',
+          entityType: 'DOCTOR',
+          entityId: rx.doctor_id,
+          territoryId: territory_id || null,
+          description: `Submitted prescription for Doctor #${rx.doctor_id} (${itemCount} tagged product(s))`,
+        });
 
         await connection.commit();
         syncedIds.push(rx.prescription_id);

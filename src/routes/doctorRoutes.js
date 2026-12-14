@@ -1,6 +1,7 @@
 import express from 'express';
-import { getConnection, closeConnection } from '../config/db.js';
+import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
+import { logActivity, detectSourcePlatform } from '../utils/auditLogger.js';
 
 const router = express.Router();
 
@@ -173,7 +174,22 @@ router.post(
     try {
       connection = await getConnection();
 
-      const updateResult = await connection.execute(
+      const docRes = await connection.execute(
+        `SELECT full_name, territory_id FROM doctors WHERE doctor_id = :doctor_id`,
+        { doctor_id: parsedDoctorId }
+      );
+
+      if (docRes.rows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'Doctor not found',
+        });
+      }
+
+      const doctorName = docRes.rows[0].FULL_NAME || `Doctor #${parsedDoctorId}`;
+      const territoryId = docRes.rows[0].TERRITORY_ID || null;
+
+      await connection.execute(
         `UPDATE doctors
          SET approval_status = :approval_status,
              rejection_reason = :rejection_reason,
@@ -184,21 +200,32 @@ router.post(
           rejection_reason: cleanReason,
           doctor_id: parsedDoctorId,
         },
-        { autoCommit: true }
+        { autoCommit: false }
       );
 
-      if (updateResult.rowsAffected === 0) {
-        return res.status(404).json({
-          success: false,
-          message: 'Doctor not found',
-        });
-      }
+      await logActivity({
+        conn: connection,
+        actorId: req.user.mpo_id,
+        actorRole: req.user.role,
+        sourcePlatform: detectSourcePlatform(req, 'APP'),
+        actionType: 'DOCTOR_VERIFIED',
+        entityType: 'DOCTOR',
+        entityId: parsedDoctorId,
+        territoryId,
+        description:
+          dbStatus === 'ACTIVE'
+            ? `Approved doctor "${doctorName}" (#${parsedDoctorId})`
+            : `Rejected doctor "${doctorName}" (#${parsedDoctorId})${cleanReason ? `: ${cleanReason}` : ''}`,
+      });
+
+      await connection.commit();
 
       res.json({
         success: true,
         message: 'Doctor status updated successfully',
       });
     } catch (error) {
+      await safeRollback(connection);
       res.status(500).json({
         success: false,
         message: 'Failed to update doctor status',
