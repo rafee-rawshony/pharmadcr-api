@@ -99,8 +99,8 @@ function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') 
 
 // ============================================================================
 // 1. GET /api/v1/sync/master-data
-//    Download doctors, products, stocks, gifts, assigned chamber calls, and
-//    pending new-doctor discovery tasks for offline Room DB
+//    Download doctors, products, stocks, gifts, latest active tour plan cycle,
+//    and pending new-doctor discovery tasks for offline Room DB
 // ============================================================================
 router.get('/master-data', authenticateToken, async (req, res) => {
   const { mpo_id, territory_id } = req.user;
@@ -154,7 +154,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch today's assigned chamber calls (including chamber GPS for verification)
+    // Fetch the MPO's latest active assigned tour plan cycle (persists until Manager assigns a newer date)
     const tourPlanResult = await connection.execute(
       `SELECT tp.plan_id, tp.doctor_id, TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
               tp.status, tp.call_notes, d.title, d.full_name, d.specialty,
@@ -162,7 +162,12 @@ router.get('/master-data', authenticateToken, async (req, res) => {
        FROM daily_tour_plans tp
        JOIN doctors d ON tp.doctor_id = d.doctor_id
        WHERE tp.mpo_id = :mpo_id
-         AND TRUNC(tp.planned_date) = TRUNC(SYSDATE)`,
+         AND TRUNC(tp.planned_date) = (
+           SELECT MAX(TRUNC(planned_date))
+           FROM daily_tour_plans
+           WHERE mpo_id = :mpo_id
+         )
+       ORDER BY tp.plan_id ASC`,
       { mpo_id }
     );
 
@@ -370,20 +375,33 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // Mark assigned chamber call as VISITED in daily_tour_plans
-        await connection.execute(
-          `UPDATE daily_tour_plans
-           SET status = 'VISITED'
-           WHERE mpo_id = :mpo_id
-             AND doctor_id = :doctor_id
-             AND TRUNC(planned_date) = TRUNC(:visit_date)`,
-          {
-            mpo_id,
-            doctor_id: visit.doctor_id,
-            visit_date: visitDateObj,
-          },
-          { autoCommit: false }
-        );
+        // Mark active tour plan call as VISITED (matches by plan_id if provided, otherwise latest active cycle)
+        if (visit.plan_id) {
+          await connection.execute(
+            `UPDATE daily_tour_plans
+             SET status = 'VISITED'
+             WHERE plan_id = :plan_id
+               AND mpo_id = :mpo_id`,
+            {
+              plan_id: visit.plan_id,
+              mpo_id,
+            },
+            { autoCommit: false }
+          );
+        } else {
+          await connection.execute(
+            `UPDATE daily_tour_plans
+             SET status = 'VISITED'
+             WHERE mpo_id = :mpo_id
+               AND doctor_id = :doctor_id
+               AND status = 'PLANNED'`,
+            {
+              mpo_id,
+              doctor_id: visit.doctor_id,
+            },
+            { autoCommit: false }
+          );
+        }
 
         await connection.commit();
         syncedIds.push(visit.visit_id);
@@ -468,7 +486,7 @@ router.post('/upload-prescription-image', authenticateToken, upload.single('imag
 // ============================================================================
 // 4. POST /api/v1/sync/prescriptions
 //    Sync offline prescription captures and tagged medicines in batch
-//    Requires a logged visit for the same MPO & Doctor on that day
+//    Requires a logged visit for the same MPO & Doctor in the active tour cycle
 // ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
@@ -513,13 +531,21 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
 
         const captureTimeObj = parseDateValue(rx.capture_time, 'capture_time') || new Date();
 
-        // Verify that the MPO completed a visit to this Doctor today (allowing +/- 1 day for UTC offset)
+        // Verify that the MPO logged a visit to this Doctor during the current active tour_plan cycle
         const visitCheck = await connection.execute(
           `SELECT COUNT(*) AS cnt
-           FROM visit_logs
-           WHERE mpo_id = :mpo_id
-             AND doctor_id = :doctor_id
-             AND TRUNC(visit_date) BETWEEN TRUNC(:capture_time) - 1 AND TRUNC(:capture_time) + 1`,
+           FROM visit_logs vl
+           WHERE vl.mpo_id = :mpo_id
+             AND vl.doctor_id = :doctor_id
+             AND TRUNC(vl.visit_date) >= LEAST(
+               TRUNC(:capture_time),
+               NVL(
+                 (SELECT MAX(TRUNC(tp.planned_date))
+                  FROM daily_tour_plans tp
+                  WHERE tp.mpo_id = :mpo_id),
+                 TRUNC(:capture_time)
+               )
+             ) - 1`,
           {
             mpo_id,
             doctor_id: rx.doctor_id,
@@ -528,7 +554,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         );
 
         if (visitCheck.rows[0].CNT === 0) {
-          throw new Error('Cannot submit prescription without a Doctor Visit logged today');
+          throw new Error('Cannot submit prescription without a Doctor Visit logged in the active tour cycle');
         }
 
         // Save prescription header with Cloudinary URL
