@@ -432,121 +432,127 @@ router.get('/chambers', authenticateToken, authorizeRoles('MANAGER', 'ADMIN'), a
 });
 
 // ============================================================================
-// 5. POST /api/v1/manager/assign-calls
-//    Divide & assign existing chambers (doctor_ids) to an MPO for a specific date
-//    Populates daily_tour_plans so the MPO sees the list and confirms via GPS
+// 5. POST /api/v1/manager/tour-plans & /api/v1/manager/assign-calls
+//    Divide & assign approved doctors (doctor_ids) to an MPO for a planned_date
+//    Inserts rows into daily_tour_plans with status = 'PENDING'
 // ============================================================================
+async function handleAssignTourPlans(req, res) {
+  const managerId = req.user.mpo_id;
+  const { mpo_id, doctor_ids, planned_date, call_notes } = req.body || {};
+
+  const targetMpoId = Number(mpo_id);
+  if (!Number.isInteger(targetMpoId) || targetMpoId <= 0) {
+    return res.status(400).json({ success: false, message: 'Valid mpo_id is required' });
+  }
+
+  if (!Array.isArray(doctor_ids) || doctor_ids.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'doctor_ids array is required with at least one doctor ID',
+    });
+  }
+
+  let parsedDate;
+  try {
+    parsedDate = parseDateInput(planned_date, 'planned_date', true);
+  } catch (dateErr) {
+    return res.status(400).json({ success: false, message: dateErr.message });
+  }
+
+  let connection;
+  try {
+    connection = await getConnection();
+
+    const check = await verifyMpoUnderManager(connection, targetMpoId, req.user);
+    if (!check.ok) {
+      return res.status(check.status).json({ success: false, message: check.message });
+    }
+
+    const assignedDoctorIds = [];
+    const skippedDoctorIds = [];
+
+    for (const rawDocId of doctor_ids) {
+      const docId = Number(rawDocId);
+      if (!Number.isInteger(docId) || docId <= 0) {
+        throw new Error(`Invalid doctor_id in list: ${rawDocId}`);
+      }
+
+      const docCheck = await connection.execute(
+        `SELECT doctor_id FROM doctors WHERE doctor_id = :doctor_id AND approval_status = 'ACTIVE'`,
+        { doctor_id: docId }
+      );
+      if (docCheck.rows.length === 0) {
+        throw new Error(`Approved doctor with ID ${docId} not found`);
+      }
+
+      const dupCheck = await connection.execute(
+        `SELECT COUNT(*) AS cnt
+         FROM daily_tour_plans
+         WHERE mpo_id = :mpo_id
+           AND doctor_id = :doctor_id
+           AND TRUNC(planned_date) = TRUNC(:planned_date)`,
+        { mpo_id: targetMpoId, doctor_id: docId, planned_date: parsedDate }
+      );
+
+      if (dupCheck.rows[0].CNT > 0) {
+        skippedDoctorIds.push(docId);
+        continue;
+      }
+
+      await connection.execute(
+        `INSERT INTO daily_tour_plans (
+           mpo_id, doctor_id, planned_date, status, assigned_by_manager_id, call_notes
+         ) VALUES (
+           :mpo_id, :doctor_id, :planned_date, 'PENDING', :manager_id, :call_notes
+         )`,
+        {
+          mpo_id: targetMpoId,
+          doctor_id: docId,
+          planned_date: parsedDate,
+          manager_id: managerId,
+          call_notes: isNonEmptyString(call_notes) ? call_notes.trim() : null,
+        },
+        { autoCommit: false }
+      );
+
+      assignedDoctorIds.push(docId);
+    }
+
+    await connection.commit();
+
+    res.status(201).json({
+      success: true,
+      message: 'Tour plan assigned to MPO successfully',
+      mpo_id: targetMpoId,
+      planned_date,
+      assigned_count: assignedDoctorIds.length,
+      assigned_doctor_ids: assignedDoctorIds,
+      skipped_already_assigned_ids: skippedDoctorIds,
+    });
+  } catch (error) {
+    await safeRollback(connection);
+    res.status(400).json({
+      success: false,
+      message: 'Failed to assign tour plan',
+      error: error.message,
+    });
+  } finally {
+    await closeConnection(connection);
+  }
+}
+
+router.post(
+  '/tour-plans',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  handleAssignTourPlans
+);
+
 router.post(
   '/assign-calls',
   authenticateToken,
   authorizeRoles('MANAGER', 'ADMIN'),
-  async (req, res) => {
-    const managerId = req.user.mpo_id;
-    const { mpo_id, doctor_ids, planned_date, call_notes } = req.body || {};
-
-    const targetMpoId = Number(mpo_id);
-    if (!Number.isInteger(targetMpoId) || targetMpoId <= 0) {
-      return res.status(400).json({ success: false, message: 'Valid mpo_id is required' });
-    }
-
-    if (!Array.isArray(doctor_ids) || doctor_ids.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'doctor_ids array is required with at least one chamber/doctor ID',
-      });
-    }
-
-    let parsedDate;
-    try {
-      parsedDate = parseDateInput(planned_date, 'planned_date', true);
-    } catch (dateErr) {
-      return res.status(400).json({ success: false, message: dateErr.message });
-    }
-
-    let connection;
-    try {
-      connection = await getConnection();
-
-      // Verify target MPO belongs to this Manager
-      const check = await verifyMpoUnderManager(connection, targetMpoId, req.user);
-      if (!check.ok) {
-        return res.status(check.status).json({ success: false, message: check.message });
-      }
-
-      const assignedDoctorIds = [];
-      const skippedDoctorIds = [];
-
-      for (const rawDocId of doctor_ids) {
-        const docId = Number(rawDocId);
-        if (!Number.isInteger(docId) || docId <= 0) {
-          throw new Error(`Invalid doctor_id in list: ${rawDocId}`);
-        }
-
-        // Verify doctor exists and is ACTIVE
-        const docCheck = await connection.execute(
-          `SELECT doctor_id FROM doctors WHERE doctor_id = :doctor_id AND approval_status = 'ACTIVE'`,
-          { doctor_id: docId }
-        );
-        if (docCheck.rows.length === 0) {
-          throw new Error(`Active chamber/doctor with ID ${docId} not found`);
-        }
-
-        // Avoid duplicate assignment for the same MPO, Doctor, and Date
-        const dupCheck = await connection.execute(
-          `SELECT COUNT(*) AS cnt
-           FROM daily_tour_plans
-           WHERE mpo_id = :mpo_id
-             AND doctor_id = :doctor_id
-             AND TRUNC(planned_date) = TRUNC(:planned_date)`,
-          { mpo_id: targetMpoId, doctor_id: docId, planned_date: parsedDate }
-        );
-
-        if (dupCheck.rows[0].CNT > 0) {
-          skippedDoctorIds.push(docId);
-          continue;
-        }
-
-        // Insert into daily_tour_plans with status 'PLANNED'
-        await connection.execute(
-          `INSERT INTO daily_tour_plans (
-             mpo_id, doctor_id, planned_date, status, assigned_by_manager_id, call_notes
-           ) VALUES (
-             :mpo_id, :doctor_id, :planned_date, 'PLANNED', :manager_id, :call_notes
-           )`,
-          {
-            mpo_id: targetMpoId,
-            doctor_id: docId,
-            planned_date: parsedDate,
-            manager_id: managerId,
-            call_notes: isNonEmptyString(call_notes) ? call_notes.trim() : null,
-          },
-          { autoCommit: false }
-        );
-
-        assignedDoctorIds.push(docId);
-      }
-
-      await connection.commit();
-
-      res.status(201).json({
-        success: true,
-        message: 'Chamber call plan assigned to MPO successfully',
-        mpo_id: targetMpoId,
-        assigned_count: assignedDoctorIds.length,
-        assigned_doctor_ids: assignedDoctorIds,
-        skipped_already_assigned_ids: skippedDoctorIds,
-      });
-    } catch (error) {
-      await safeRollback(connection);
-      res.status(400).json({
-        success: false,
-        message: 'Failed to assign chamber calls',
-        error: error.message,
-      });
-    } finally {
-      await closeConnection(connection);
-    }
-  }
+  handleAssignTourPlans
 );
 
 // ============================================================================

@@ -99,28 +99,65 @@ function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') 
 
 // ============================================================================
 // 1. GET /api/v1/sync/master-data
-//    Download doctors, products, stocks, gifts, latest active tour plan cycle,
-//    and pending new-doctor discovery tasks for offline Room DB
+//    Strict per-MPO data isolation for tour plans, stocks, gifts, and tasks.
+//    Returns territory doctors for MPO, area/team doctors for MANAGER, and
+//    all APPROVED ('ACTIVE') doctors for ADMIN.
 // ============================================================================
 router.get('/master-data', authenticateToken, async (req, res) => {
-  const { mpo_id, territory_id } = req.user;
+  const { mpo_id, territory_id, role } = req.user;
   let connection;
 
   try {
     connection = await getConnection();
 
-    // Fetch active doctors/chambers in MPO's assigned territory
-    const doctorsResult = await connection.execute(
-      `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
-              doctor_type, mobile, assistant_name, assistant_mobile,
-              hospital_name, chamber_address, chamber_lat, chamber_lng,
-              visiting_days_hours, nameplate_image_url
-       FROM doctors
-       WHERE territory_id = :territory_id
-         AND approval_status = 'ACTIVE'
-       ORDER BY full_name ASC`,
-      { territory_id }
-    );
+    // Fetch approved ('ACTIVE') doctors scoped by role
+    let doctorsResult;
+    if (role === 'ADMIN') {
+      doctorsResult = await connection.execute(
+        `SELECT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
+                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
+                d.visiting_days_hours, d.nameplate_image_url
+         FROM doctors d
+         WHERE d.approval_status = 'ACTIVE'
+         ORDER BY d.full_name ASC`
+      );
+    } else if (role === 'MANAGER') {
+      doctorsResult = await connection.execute(
+        `SELECT DISTINCT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
+                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
+                d.visiting_days_hours, d.nameplate_image_url
+         FROM doctors d
+         LEFT JOIN territories t ON d.territory_id = t.territory_id
+         LEFT JOIN mpo_users creator ON d.created_by_mpo_id = creator.mpo_id
+         WHERE d.approval_status = 'ACTIVE'
+           AND (
+             d.territory_id = :territory_id
+             OR creator.manager_id = :mpo_id
+             OR UPPER(t.area_name) = (
+               SELECT UPPER(t2.area_name)
+               FROM mpo_users mgr
+               JOIN territories t2 ON mgr.territory_id = t2.territory_id
+               WHERE mgr.mpo_id = :mpo_id
+             )
+           )
+         ORDER BY d.full_name ASC`,
+        { territory_id: territory_id ?? null, mpo_id }
+      );
+    } else {
+      doctorsResult = await connection.execute(
+        `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
+                doctor_type, mobile, assistant_name, assistant_mobile,
+                hospital_name, chamber_address, chamber_lat, chamber_lng,
+                visiting_days_hours, nameplate_image_url
+         FROM doctors
+         WHERE territory_id = :territory_id
+           AND approval_status = 'ACTIVE'
+         ORDER BY full_name ASC`,
+        { territory_id }
+      );
+    }
 
     // Fetch all active medicines for offline search
     const productsResult = await connection.execute(
@@ -375,7 +412,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // Mark active tour plan call as VISITED (matches by plan_id if provided, otherwise latest active cycle)
+        // Mark active tour plan call as VISITED (supports both 'PENDING' and 'PLANNED' statuses)
         if (visit.plan_id) {
           await connection.execute(
             `UPDATE daily_tour_plans
@@ -394,7 +431,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
              SET status = 'VISITED'
              WHERE mpo_id = :mpo_id
                AND doctor_id = :doctor_id
-               AND status = 'PLANNED'`,
+               AND status IN ('PENDING', 'PLANNED')`,
             {
               mpo_id,
               doctor_id: visit.doctor_id,
