@@ -5,7 +5,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import 'dotenv/config';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
-import { logActivity } from '../utils/auditLogger.js';
+import { logActivity, AUDIT_ACTIONS } from '../utils/auditLogger.js';
 
 const router = express.Router();
 
@@ -60,6 +60,22 @@ function parseVisitShift(value) {
     throw new Error(`Invalid visit_shift. Allowed values: ${VALID_VISIT_SHIFTS.join(', ')}`);
   }
   return normalized;
+}
+
+async function getDoctorDisplayName(connection, doctorId) {
+  const res = await connection.execute(
+    `SELECT title, full_name FROM doctors WHERE doctor_id = :doctor_id`,
+    { doctor_id: Number(doctorId) }
+  );
+  if (res.rows.length === 0) {
+    return `Doctor #${doctorId}`;
+  }
+  const title = String(res.rows[0].TITLE || '').trim();
+  const fullName = String(res.rows[0].FULL_NAME || '').trim();
+  if (!title) return fullName || `Doctor #${doctorId}`;
+  return fullName.toLowerCase().startsWith(title.toLowerCase())
+    ? fullName
+    : `${title} ${fullName}`.trim();
 }
 
 // Store uploaded file temporarily in memory buffer (max 5MB, JPG/PNG/WEBP only)
@@ -202,8 +218,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch the MPO's latest active assigned tour plan cycle (persists until Manager assigns a newer date)
-    const tourPlanResult = await connection.execute(
+    const callPlanResult = await connection.execute(
       `SELECT tp.plan_id, tp.doctor_id, TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
               tp.status, tp.call_notes, d.title, d.full_name, d.specialty,
               d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng
@@ -219,7 +234,6 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    // Fetch pending tasks assigned by Manager to discover & add new chambers/doctors
     const doctorTasksResult = await connection.execute(
       `SELECT dt.task_id, dt.target_location, dt.doctor_name_hint, dt.instructions,
               TO_CHAR(dt.due_date, 'YYYY-MM-DD') AS due_date, dt.status,
@@ -232,6 +246,8 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
+    const activeCallPlan = callPlanResult.rows;
+
     res.json({
       success: true,
       synced_at: new Date().toISOString(),
@@ -240,7 +256,8 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         products: productsResult.rows,
         sample_stocks: stockResult.rows,
         gift_items: giftItemsResult.rows,
-        today_tour_plan: tourPlanResult.rows,
+        active_call_plan: activeCallPlan,
+        today_tour_plan: activeCallPlan,
         doctor_tasks: doctorTasksResult.rows,
       },
     });
@@ -451,16 +468,19 @@ router.post('/visits', authenticateToken, async (req, res) => {
           );
         }
 
+        const doctorName = await getDoctorDisplayName(connection, visit.doctor_id);
+        const shiftLabel = visitShift || 'CHAMBER';
+
         await logActivity({
           conn: connection,
           actorId: mpo_id,
           actorRole: role,
           sourcePlatform: 'APP',
-          actionType: 'DOCTOR_CALL',
+          actionType: AUDIT_ACTIONS.DOCTOR_CALL,
           entityType: 'DOCTOR',
           entityId: visit.doctor_id,
           territoryId: territory_id || null,
-          description: `Logged ${visitShift || 'CHAMBER'} visit for Doctor #${visit.doctor_id}`,
+          description: `Completed ${shiftLabel} Doctor Call with ${doctorName}`,
         });
 
         await connection.commit();
@@ -614,7 +634,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         );
 
         if (visitCheck.rows[0].CNT === 0) {
-          throw new Error('Cannot submit prescription without a Doctor Visit logged in the active tour cycle');
+          throw new Error('Cannot submit Rx capture without a Doctor Call logged in the active call plan cycle');
         }
 
         // Save prescription header with Cloudinary URL
@@ -641,11 +661,10 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         );
 
         // Save tagged medicines and quantities
-        let itemCount = 0;
         if (Array.isArray(rx.items)) {
           for (const item of rx.items) {
             if (!item?.product_id) {
-              throw new Error('Prescription item product_id is required');
+              throw new Error('Rx item product_id is required');
             }
             const qty = Math.max(1, Number(item.quantity) || 1);
 
@@ -669,20 +688,21 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             if (itemResult.rowsAffected === 0) {
               throw new Error(`Product ID ${item.product_id} not found`);
             }
-            itemCount += 1;
           }
         }
+
+        const doctorName = await getDoctorDisplayName(connection, rx.doctor_id);
 
         await logActivity({
           conn: connection,
           actorId: mpo_id,
           actorRole: role,
           sourcePlatform: 'APP',
-          actionType: 'PRESCRIPTION_SUBMITTED',
+          actionType: AUDIT_ACTIONS.PRESCRIPTION_SUBMITTED,
           entityType: 'DOCTOR',
           entityId: rx.doctor_id,
           territoryId: territory_id || null,
-          description: `Submitted prescription for Doctor #${rx.doctor_id} (${itemCount} tagged product(s))`,
+          description: `Submitted Rx capture for ${doctorName}`,
         });
 
         await connection.commit();

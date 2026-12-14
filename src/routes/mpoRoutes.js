@@ -280,6 +280,8 @@ router.post('/doctors', authenticateToken, async (req, res) => {
       );
     }
 
+    const doctorName = `${title.trim()} ${full_name.trim()}`.trim();
+
     await logActivity({
       conn: connection,
       actorId: mpo_id,
@@ -289,7 +291,7 @@ router.post('/doctors', authenticateToken, async (req, res) => {
       entityType: 'DOCTOR',
       entityId: newDoctorId,
       territoryId: territory_id ?? 1,
-      description: `Submitted new doctor request "${title.trim()} ${full_name.trim()}" (BMDC: ${bmdc_reg_no.trim()})`,
+      description: `Submitted Doctor Enlistment request for ${doctorName}`,
     });
 
     await connection.commit();

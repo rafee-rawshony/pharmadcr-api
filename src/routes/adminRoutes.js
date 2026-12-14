@@ -934,6 +934,8 @@ router.post('/allocate-stock', async (req, res) => {
       );
     }
 
+    const targetMpoId = Number(mpo_id);
+
     await logActivity({
       conn,
       actorId: req.user.mpo_id,
@@ -943,7 +945,7 @@ router.post('/allocate-stock', async (req, res) => {
       entityType: type,
       entityId: Number(item_id),
       territoryId: mpoTerritoryId,
-      description: `Allocated ${qty} ${type} item(s) (#${item_id}) to ${mpoName}`,
+      description: `Allocated ${qty} ${type} unit(s) to MPO #${targetMpoId}`,
     });
 
     await conn.commit();

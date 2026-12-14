@@ -175,7 +175,7 @@ router.post(
       connection = await getConnection();
 
       const docRes = await connection.execute(
-        `SELECT full_name, territory_id FROM doctors WHERE doctor_id = :doctor_id`,
+        `SELECT title, full_name, territory_id FROM doctors WHERE doctor_id = :doctor_id`,
         { doctor_id: parsedDoctorId }
       );
 
@@ -186,8 +186,14 @@ router.post(
         });
       }
 
-      const doctorName = docRes.rows[0].FULL_NAME || `Doctor #${parsedDoctorId}`;
+      const rawName = String(docRes.rows[0].FULL_NAME || '').trim();
+      const rawTitle = String(docRes.rows[0].TITLE || '').trim();
+      const doctorName =
+        rawTitle && !rawName.toLowerCase().startsWith(rawTitle.toLowerCase())
+          ? `${rawTitle} ${rawName}`.trim()
+          : rawName || `Doctor #${parsedDoctorId}`;
       const territoryId = docRes.rows[0].TERRITORY_ID || null;
+      const actionLabel = dbStatus === 'ACTIVE' ? 'APPROVED' : 'REJECTED';
 
       await connection.execute(
         `UPDATE doctors
@@ -212,10 +218,7 @@ router.post(
         entityType: 'DOCTOR',
         entityId: parsedDoctorId,
         territoryId,
-        description:
-          dbStatus === 'ACTIVE'
-            ? `Approved doctor "${doctorName}" (#${parsedDoctorId})`
-            : `Rejected doctor "${doctorName}" (#${parsedDoctorId})${cleanReason ? `: ${cleanReason}` : ''}`,
+        description: `${actionLabel} Doctor Enlistment for ${doctorName}`,
       });
 
       await connection.commit();

@@ -3,16 +3,14 @@ import oracledb from 'oracledb';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
 import { fetchPendingDoctors } from './doctorRoutes.js';
-import { logActivity, detectSourcePlatform } from '../utils/auditLogger.js';
+import { logActivity, detectSourcePlatform, AUDIT_ACTIONS } from '../utils/auditLogger.js';
 
 const router = express.Router();
 
-// Helper: Validate non-empty strings
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-// Helper: Parse optional or required date strings safely
 function parseDateInput(value, fieldName, required = false) {
   if (value === undefined || value === null || value === '') {
     if (required) throw new Error(`${fieldName} is required`);
@@ -23,6 +21,15 @@ function parseDateInput(value, fieldName, required = false) {
     throw new Error(`Invalid date format for ${fieldName}`);
   }
   return parsed;
+}
+
+function formatDoctorDisplayName(title, fullName) {
+  const rawName = String(fullName || '').trim();
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return rawName;
+  return rawName.toLowerCase().startsWith(cleanTitle.toLowerCase())
+    ? rawName
+    : `${cleanTitle} ${rawName}`.trim();
 }
 
 // Helper: Ensure an MPO exists and belongs to the logged-in Manager (ADMIN can access any MPO)
@@ -154,13 +161,83 @@ router.get(
           territory_name: row.TERRITORY_NAME || null,
           visit_count: visits,
           prescription_count: prescriptions,
+          assigned_calls: assigned,
+          completed_calls: visited,
+          pending_calls: pending,
           assigned_chambers: assigned,
           visited_chambers: visited,
           pending_chambers: pending,
         };
       });
 
-      // 2. Count pending doctor discovery tasks assigned by this manager (or all for ADMIN)
+      // 2. Fetch active call plans across the team's latest planned cycle
+      const activeCallPlansQuery = isAdmin
+        ? `SELECT tp.plan_id,
+                  tp.mpo_id,
+                  u.full_name AS mpo_name,
+                  tp.doctor_id,
+                  d.title,
+                  d.full_name AS doctor_name,
+                  d.specialty,
+                  d.chamber_address,
+                  t.territory_name,
+                  TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
+                  tp.status,
+                  tp.call_notes
+           FROM daily_tour_plans tp
+           JOIN mpo_users u ON tp.mpo_id = u.mpo_id
+           JOIN doctors d ON tp.doctor_id = d.doctor_id
+           LEFT JOIN territories t ON d.territory_id = t.territory_id
+           WHERE u.role = 'MPO'
+             AND u.is_active = 1
+             AND TRUNC(tp.planned_date) = (
+               SELECT MAX(TRUNC(tp2.planned_date))
+               FROM daily_tour_plans tp2
+               WHERE tp2.mpo_id = tp.mpo_id
+             )
+           ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`
+        : `SELECT tp.plan_id,
+                  tp.mpo_id,
+                  u.full_name AS mpo_name,
+                  tp.doctor_id,
+                  d.title,
+                  d.full_name AS doctor_name,
+                  d.specialty,
+                  d.chamber_address,
+                  t.territory_name,
+                  TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
+                  tp.status,
+                  tp.call_notes
+           FROM daily_tour_plans tp
+           JOIN mpo_users u ON tp.mpo_id = u.mpo_id
+           JOIN doctors d ON tp.doctor_id = d.doctor_id
+           LEFT JOIN territories t ON d.territory_id = t.territory_id
+           WHERE u.role = 'MPO'
+             AND u.is_active = 1
+             AND u.manager_id = :manager_id
+             AND TRUNC(tp.planned_date) = (
+               SELECT MAX(TRUNC(tp2.planned_date))
+               FROM daily_tour_plans tp2
+               WHERE tp2.mpo_id = tp.mpo_id
+             )
+           ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`;
+
+      const activePlansResult = await connection.execute(activeCallPlansQuery, teamBinds);
+      const activeCallPlans = activePlansResult.rows.map((row) => ({
+        plan_id: row.PLAN_ID,
+        mpo_id: row.MPO_ID,
+        mpo_name: row.MPO_NAME,
+        doctor_id: row.DOCTOR_ID,
+        doctor_name: formatDoctorDisplayName(row.TITLE, row.DOCTOR_NAME),
+        specialty: row.SPECIALTY,
+        chamber_address: row.CHAMBER_ADDRESS,
+        territory_name: row.TERRITORY_NAME || null,
+        planned_date: row.PLANNED_DATE,
+        status: row.STATUS,
+        call_notes: row.CALL_NOTES || null,
+      }));
+
+      // 3. Count pending doctor discovery tasks assigned by this manager (or all for ADMIN)
       const tasksResult = await connection.execute(
         isAdmin
           ? `SELECT COUNT(*) AS cnt FROM doctor_discovery_tasks WHERE status = 'PENDING'`
@@ -169,7 +246,7 @@ router.get(
       );
       const pendingTasksCount = Number(tasksResult.rows[0]?.CNT) || 0;
 
-      // 3. Fetch pending doctor onboarding requests using shared helper
+      // 4. Fetch pending doctor enlistment requests
       const pendingDoctors = await fetchPendingDoctors(connection, req.user);
 
       res.json({
@@ -183,6 +260,8 @@ router.get(
             pending_tasks: pendingTasksCount,
           },
           team_activity: teamActivity,
+          active_call_plans: activeCallPlans,
+          active_tour_plans: activeCallPlans,
           pending_doctors: pendingDoctors,
         },
       });
@@ -199,125 +278,128 @@ router.get(
 );
 
 // ============================================================================
-// 0B. GET /api/v1/manager/mpo/:mpoId/chambers
+// 0B. GET /api/v1/manager/mpo/:mpoId/call-plan & /mpo/:mpoId/chambers
 //     Detailed Visited (COMPLETED) vs Not Visited (PENDING) chamber breakdown
-//     for a specific MPO in their active tour plan cycle
 // ============================================================================
+async function handleGetMpoCallPlan(req, res) {
+  const mpoId = Number(req.params.mpoId);
+  if (!Number.isInteger(mpoId) || mpoId <= 0) {
+    return res.status(400).json({ success: false, message: 'Invalid mpoId parameter' });
+  }
+
+  let conn;
+  try {
+    conn = await getConnection();
+
+    const check = await verifyMpoUnderManager(conn, mpoId, req.user);
+    if (!check.ok) {
+      return res.status(check.status).json({ success: false, message: check.message });
+    }
+
+    const chambersRes = await conn.execute(
+      `SELECT
+         p.plan_id,
+         p.doctor_id,
+         d.title,
+         d.full_name AS doctor_name,
+         d.specialty,
+         d.chamber_address,
+         TO_CHAR(p.planned_date, 'YYYY-MM-DD') AS planned_date,
+         p.status AS plan_status,
+         v.visit_id,
+         TO_CHAR(v.visit_date, 'YYYY-MM-DD HH24:MI') AS visit_date,
+         v.visit_shift,
+         v.distance_meters,
+         v.remarks,
+         (SELECT COUNT(*)
+          FROM prescription_captures pc
+          WHERE pc.mpo_id = p.mpo_id
+            AND pc.doctor_id = p.doctor_id
+            AND TRUNC(CAST(pc.capture_time AS DATE)) >= TRUNC(p.planned_date)) AS prescription_count
+       FROM daily_tour_plans p
+       JOIN doctors d ON p.doctor_id = d.doctor_id
+       OUTER APPLY (
+         SELECT vl.visit_id, vl.visit_date, vl.visit_shift, vl.distance_meters, vl.remarks
+         FROM visit_logs vl
+         WHERE vl.mpo_id = p.mpo_id
+           AND vl.doctor_id = p.doctor_id
+           AND (vl.plan_id = p.plan_id OR TRUNC(vl.visit_date) >= TRUNC(p.planned_date))
+         ORDER BY vl.visit_date DESC
+         FETCH FIRST 1 ROW ONLY
+       ) v
+       WHERE p.mpo_id = :mpoId
+         AND TRUNC(p.planned_date) = (
+           SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = :mpoId
+         )
+       ORDER BY d.full_name ASC`,
+      { mpoId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
+
+    const visitedChambers = [];
+    const notVisitedChambers = [];
+
+    for (const r of chambersRes.rows) {
+      const isVisited = r.VISIT_ID !== null || String(r.PLAN_STATUS).toUpperCase() === 'VISITED';
+      const fullName = formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME);
+
+      const item = {
+        plan_id: r.PLAN_ID,
+        doctor_id: r.DOCTOR_ID,
+        doctor_name: fullName,
+        specialty: r.SPECIALTY,
+        chamber_address: r.CHAMBER_ADDRESS,
+        planned_date: r.PLANNED_DATE,
+        status: isVisited ? 'VISITED' : 'PENDING',
+        visit_id: r.VISIT_ID || null,
+        visit_date: r.VISIT_DATE || null,
+        visit_shift: r.VISIT_SHIFT || null,
+        distance_meters: r.DISTANCE_METERS ?? null,
+        remarks: r.REMARKS || null,
+        prescription_count: Number(r.PRESCRIPTION_COUNT || 0),
+      };
+
+      if (isVisited) {
+        visitedChambers.push(item);
+      } else {
+        notVisitedChambers.push(item);
+      }
+    }
+
+    res.json({
+      success: true,
+      mpo: {
+        mpo_id: check.mpo.MPO_ID,
+        username: check.mpo.SAP_EMPLOYEE_CODE,
+        full_name: check.mpo.FULL_NAME,
+      },
+      summary: {
+        total_assigned: chambersRes.rows.length,
+        visited_count: visitedChambers.length,
+        not_visited_count: notVisitedChambers.length,
+      },
+      visited_chambers: visitedChambers,
+      not_visited_chambers: notVisitedChambers,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  } finally {
+    await closeConnection(conn);
+  }
+}
+
+router.get(
+  '/mpo/:mpoId/call-plan',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  handleGetMpoCallPlan
+);
+
 router.get(
   '/mpo/:mpoId/chambers',
   authenticateToken,
   authorizeRoles('MANAGER', 'ADMIN'),
-  async (req, res) => {
-    const mpoId = Number(req.params.mpoId);
-    if (!Number.isInteger(mpoId) || mpoId <= 0) {
-      return res.status(400).json({ success: false, message: 'Invalid mpoId parameter' });
-    }
-
-    let conn;
-    try {
-      conn = await getConnection();
-
-      const check = await verifyMpoUnderManager(conn, mpoId, req.user);
-      if (!check.ok) {
-        return res.status(check.status).json({ success: false, message: check.message });
-      }
-
-      const chambersRes = await conn.execute(
-        `SELECT
-           p.plan_id,
-           p.doctor_id,
-           d.title,
-           d.full_name AS doctor_name,
-           d.specialty,
-           d.chamber_address,
-           TO_CHAR(p.planned_date, 'YYYY-MM-DD') AS planned_date,
-           p.status AS plan_status,
-           v.visit_id,
-           TO_CHAR(v.visit_date, 'YYYY-MM-DD HH24:MI') AS visit_date,
-           v.visit_shift,
-           v.distance_meters,
-           v.remarks,
-           (SELECT COUNT(*)
-            FROM prescription_captures pc
-            WHERE pc.mpo_id = p.mpo_id
-              AND pc.doctor_id = p.doctor_id
-              AND TRUNC(CAST(pc.capture_time AS DATE)) >= TRUNC(p.planned_date)) AS prescription_count
-         FROM daily_tour_plans p
-         JOIN doctors d ON p.doctor_id = d.doctor_id
-         OUTER APPLY (
-           SELECT vl.visit_id, vl.visit_date, vl.visit_shift, vl.distance_meters, vl.remarks
-           FROM visit_logs vl
-           WHERE vl.mpo_id = p.mpo_id
-             AND vl.doctor_id = p.doctor_id
-             AND (vl.plan_id = p.plan_id OR TRUNC(vl.visit_date) >= TRUNC(p.planned_date))
-           ORDER BY vl.visit_date DESC
-           FETCH FIRST 1 ROW ONLY
-         ) v
-         WHERE p.mpo_id = :mpoId
-           AND TRUNC(p.planned_date) = (
-             SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = :mpoId
-           )
-         ORDER BY d.full_name ASC`,
-        { mpoId },
-        { outFormat: oracledb.OUT_FORMAT_OBJECT }
-      );
-
-      const visitedChambers = [];
-      const notVisitedChambers = [];
-
-      for (const r of chambersRes.rows) {
-        const isVisited = r.VISIT_ID !== null || String(r.PLAN_STATUS).toUpperCase() === 'VISITED';
-        const rawName = r.DOCTOR_NAME || '';
-        const title = r.TITLE || '';
-        const fullName =
-          title && !rawName.toLowerCase().startsWith(title.toLowerCase())
-            ? `${title} ${rawName}`.trim()
-            : rawName;
-
-        const item = {
-          plan_id: r.PLAN_ID,
-          doctor_id: r.DOCTOR_ID,
-          doctor_name: fullName,
-          specialty: r.SPECIALTY,
-          chamber_address: r.CHAMBER_ADDRESS,
-          planned_date: r.PLANNED_DATE,
-          status: isVisited ? 'VISITED' : 'PENDING',
-          visit_id: r.VISIT_ID || null,
-          visit_date: r.VISIT_DATE || null,
-          visit_shift: r.VISIT_SHIFT || null,
-          distance_meters: r.DISTANCE_METERS ?? null,
-          remarks: r.REMARKS || null,
-          prescription_count: Number(r.PRESCRIPTION_COUNT || 0),
-        };
-
-        if (isVisited) {
-          visitedChambers.push(item);
-        } else {
-          notVisitedChambers.push(item);
-        }
-      }
-
-      res.json({
-        success: true,
-        mpo: {
-          mpo_id: check.mpo.MPO_ID,
-          username: check.mpo.SAP_EMPLOYEE_CODE,
-          full_name: check.mpo.FULL_NAME,
-        },
-        summary: {
-          total_assigned: chambersRes.rows.length,
-          visited_count: visitedChambers.length,
-          not_visited_count: notVisitedChambers.length,
-        },
-        visited_chambers: visitedChambers,
-        not_visited_chambers: notVisitedChambers,
-      });
-    } catch (err) {
-      res.status(500).json({ success: false, message: err.message });
-    } finally {
-      await closeConnection(conn);
-    }
-  }
+  handleGetMpoCallPlan
 );
 
 // ============================================================================
@@ -494,7 +576,7 @@ router.patch(
         actorId: req.user.mpo_id,
         actorRole: req.user.role,
         sourcePlatform: detectSourcePlatform(req, 'APP'),
-        actionType: 'MPO_TERRITORY_UPDATED',
+        actionType: AUDIT_ACTIONS.MPO_TERRITORY_UPDATED,
         entityType: 'USER',
         entityId: mpoId,
         territoryId,
@@ -603,11 +685,11 @@ router.get('/chambers', authenticateToken, authorizeRoles('MANAGER', 'ADMIN'), a
 });
 
 // ============================================================================
-// 5. POST /api/v1/manager/tour-plans & /api/v1/manager/assign-calls
-//    Divide & assign approved doctors (doctor_ids) to an MPO for a planned_date
+// 5. POST /api/v1/manager/call-plans (Primary)
+//    + POST /api/v1/manager/tour-plans & /assign-calls (Backward-Compatible Aliases)
 //    Inserts rows into daily_tour_plans with status = 'PENDING'
 // ============================================================================
-async function handleAssignTourPlans(req, res) {
+async function handleAssignCallPlans(req, res) {
   const managerId = req.user.mpo_id;
   const { mpo_id, doctor_ids, planned_date, call_notes } = req.body || {};
 
@@ -619,7 +701,7 @@ async function handleAssignTourPlans(req, res) {
   if (!Array.isArray(doctor_ids) || doctor_ids.length === 0) {
     return res.status(400).json({
       success: false,
-      message: 'doctor_ids array is required with at least one doctor ID',
+      message: 'doctor_ids array is required with at least one doctor chamber ID',
     });
   }
 
@@ -653,19 +735,23 @@ async function handleAssignTourPlans(req, res) {
         { doctor_id: docId }
       );
       if (docCheck.rows.length === 0) {
-        throw new Error(`Approved doctor with ID ${docId} not found`);
+        throw new Error(`Enlisted doctor chamber with ID ${docId} not found`);
       }
 
-      const dupCheck = await connection.execute(
+      // Chamber-locking check: skip doctors already assigned on this date or active in PENDING/PLANNED cycle
+      const activeLockCheck = await connection.execute(
         `SELECT COUNT(*) AS cnt
          FROM daily_tour_plans
          WHERE mpo_id = :mpo_id
            AND doctor_id = :doctor_id
-           AND TRUNC(planned_date) = TRUNC(:planned_date)`,
+           AND (
+             TRUNC(planned_date) = TRUNC(:planned_date)
+             OR UPPER(status) IN ('PENDING', 'PLANNED')
+           )`,
         { mpo_id: targetMpoId, doctor_id: docId, planned_date: parsedDate }
       );
 
-      if (dupCheck.rows[0].CNT > 0) {
+      if (activeLockCheck.rows[0].CNT > 0) {
         skippedDoctorIds.push(docId);
         continue;
       }
@@ -689,17 +775,30 @@ async function handleAssignTourPlans(req, res) {
       assignedDoctorIds.push(docId);
     }
 
+    if (assignedDoctorIds.length === 0 && skippedDoctorIds.length > 0) {
+      await safeRollback(connection);
+      return res.status(409).json({
+        success: false,
+        message: 'One or more selected doctor chambers are already assigned in an active call plan.',
+        mpo_id: targetMpoId,
+        planned_date,
+        assigned_count: 0,
+        assigned_doctor_ids: [],
+        skipped_already_assigned_ids: skippedDoctorIds,
+      });
+    }
+
     if (assignedDoctorIds.length > 0) {
       await logActivity({
         conn: connection,
         actorId: managerId,
         actorRole: req.user.role,
         sourcePlatform: detectSourcePlatform(req, 'APP'),
-        actionType: 'TOUR_PLAN_ASSIGNED',
-        entityType: 'TOUR_PLAN',
+        actionType: AUDIT_ACTIONS.CALL_PLAN_ASSIGNED,
+        entityType: 'CALL_PLAN',
         entityId: targetMpoId,
         territoryId: check.mpo.TERRITORY_ID || req.user.territory_id || null,
-        description: `Assigned ${assignedDoctorIds.length} doctor(s) to ${check.mpo.FULL_NAME} for ${planned_date}`,
+        description: `Assigned Call Plan (${assignedDoctorIds.length} doctor chamber(s)) to MPO ${check.mpo.FULL_NAME}`,
       });
     }
 
@@ -707,7 +806,10 @@ async function handleAssignTourPlans(req, res) {
 
     res.status(201).json({
       success: true,
-      message: 'Tour plan assigned to MPO successfully',
+      message:
+        skippedDoctorIds.length > 0
+          ? 'Call plan assigned to MPO successfully. One or more selected doctor chambers are already assigned in an active call plan.'
+          : 'Call plan assigned to MPO successfully',
       mpo_id: targetMpoId,
       planned_date,
       assigned_count: assignedDoctorIds.length,
@@ -718,7 +820,7 @@ async function handleAssignTourPlans(req, res) {
     await safeRollback(connection);
     res.status(400).json({
       success: false,
-      message: 'Failed to assign tour plan',
+      message: 'Failed to assign call plan',
       error: error.message,
     });
   } finally {
@@ -727,17 +829,24 @@ async function handleAssignTourPlans(req, res) {
 }
 
 router.post(
+  '/call-plans',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  handleAssignCallPlans
+);
+
+router.post(
   '/tour-plans',
   authenticateToken,
   authorizeRoles('MANAGER', 'ADMIN'),
-  handleAssignTourPlans
+  handleAssignCallPlans
 );
 
 router.post(
   '/assign-calls',
   authenticateToken,
   authorizeRoles('MANAGER', 'ADMIN'),
-  handleAssignTourPlans
+  handleAssignCallPlans
 );
 
 // ============================================================================
