@@ -330,15 +330,7 @@ async function handleGetMpoCallPlan(req, res) {
          TO_CHAR(vl.check_in_time, 'YYYY-MM-DD HH24:MI') AS check_in_time,
          vl.visit_shift,
          vl.distance_meters,
-         vl.remarks,
-         (SELECT COUNT(*)
-          FROM prescription_captures pc
-          WHERE pc.mpo_id = vl.mpo_id
-            AND pc.doctor_id = vl.doctor_id
-            AND (
-              pc.visit_id = vl.visit_id
-              OR TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(vl.visit_date)
-            )) AS prescription_count
+         vl.remarks
        FROM visit_logs vl
        JOIN doctors d ON vl.doctor_id = d.doctor_id
        LEFT JOIN daily_tour_plans p ON vl.plan_id = p.plan_id
@@ -348,6 +340,85 @@ async function handleGetMpoCallPlan(req, res) {
       { mpoId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
+
+    // 3. Batch-fetch prescription captures matching visited chambers via visit_id or same-day NULL fallback
+    const rxRes =
+      visitedRes.rows.length > 0
+        ? await conn.execute(
+            `SELECT vl.visit_id AS matched_visit_id,
+                    pc.prescription_id,
+                    pc.image_url,
+                    pc.pharmacy_name,
+                    pc.capture_time
+             FROM visit_logs vl
+             JOIN prescription_captures pc
+               ON (
+                 pc.visit_id = vl.visit_id
+                 OR (
+                   pc.visit_id IS NULL
+                   AND pc.mpo_id = vl.mpo_id
+                   AND pc.doctor_id = vl.doctor_id
+                   AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(CAST(vl.visit_date AS DATE))
+                 )
+               )
+             WHERE vl.mpo_id = :mpoId
+               ${periodCondition}
+             ORDER BY pc.capture_time DESC`,
+            { mpoId },
+            { outFormat: oracledb.OUT_FORMAT_OBJECT }
+          )
+        : { rows: [] };
+
+    const rawRxByVisitId = new Map();
+    const allPrescriptionIds = new Set();
+
+    for (const rxRow of rxRes.rows) {
+      const list = rawRxByVisitId.get(rxRow.MATCHED_VISIT_ID) || [];
+      list.push(rxRow);
+      rawRxByVisitId.set(rxRow.MATCHED_VISIT_ID, list);
+      if (rxRow.PRESCRIPTION_ID) {
+        allPrescriptionIds.add(rxRow.PRESCRIPTION_ID);
+      }
+    }
+
+    // 4. Batch-load tagged medicines from prescription_items + products
+    const medicinesByPrescriptionId = new Map();
+    if (allPrescriptionIds.size > 0) {
+      const rxIdList = Array.from(allPrescriptionIds);
+      const inBinds = {};
+      const placeholders = rxIdList.map((id, idx) => {
+        const key = `pid${idx}`;
+        inBinds[key] = id;
+        return `:${key}`;
+      });
+
+      const medRes = await conn.execute(
+        `SELECT pi.prescription_id,
+                pi.product_id,
+                COALESCE(pr.brand_name, pi.medicine_name) AS brand_name,
+                pr.generic_name,
+                pr.strength_dosage,
+                pi.quantity
+         FROM prescription_items pi
+         LEFT JOIN products pr ON pi.product_id = pr.product_id
+         WHERE pi.prescription_id IN (${placeholders.join(', ')})
+         ORDER BY pi.prescription_id ASC, pr.brand_name ASC`,
+        inBinds,
+        { outFormat: oracledb.OUT_FORMAT_OBJECT }
+      );
+
+      for (const m of medRes.rows) {
+        const meds = medicinesByPrescriptionId.get(m.PRESCRIPTION_ID) || [];
+        meds.push({
+          product_id: m.PRODUCT_ID,
+          brand_name: m.BRAND_NAME || null,
+          generic_name: m.GENERIC_NAME || null,
+          strength_dosage: m.STRENGTH_DOSAGE || null,
+          quantity: Number(m.QUANTITY || 1),
+        });
+        medicinesByPrescriptionId.set(m.PRESCRIPTION_ID, meds);
+      }
+    }
 
     const notVisitedChambers = pendingRes.rows.map((r) => ({
       plan_id: r.PLAN_ID,
@@ -366,21 +437,33 @@ async function handleGetMpoCallPlan(req, res) {
       prescription_count: 0,
     }));
 
-    const visitedChambers = visitedRes.rows.map((r) => ({
-      plan_id: r.PLAN_ID ?? null,
-      doctor_id: r.DOCTOR_ID,
-      doctor_name: formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME),
-      specialty: r.SPECIALTY,
-      chamber_address: r.CHAMBER_ADDRESS,
-      planned_date: r.PLANNED_DATE || r.VISIT_DATE,
-      status: 'VISITED',
-      visit_id: r.VISIT_ID,
-      visit_date: r.CHECK_IN_TIME || r.VISIT_DATE,
-      visit_shift: r.VISIT_SHIFT || null,
-      distance_meters: r.DISTANCE_METERS ?? null,
-      remarks: r.REMARKS || null,
-      prescription_count: Number(r.PRESCRIPTION_COUNT || 0),
-    }));
+    const visitedChambers = visitedRes.rows.map((r) => {
+      const rxRows = rawRxByVisitId.get(r.VISIT_ID) || [];
+      const prescriptions = rxRows.map((rx) => ({
+        prescription_id: rx.PRESCRIPTION_ID,
+        image_url: rx.IMAGE_URL || null,
+        pharmacy_name: rx.PHARMACY_NAME || null,
+        capture_time: rx.CAPTURE_TIME || null,
+        medicines: medicinesByPrescriptionId.get(rx.PRESCRIPTION_ID) || [],
+      }));
+
+      return {
+        plan_id: r.PLAN_ID ?? null,
+        doctor_id: r.DOCTOR_ID,
+        doctor_name: formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME),
+        specialty: r.SPECIALTY,
+        chamber_address: r.CHAMBER_ADDRESS,
+        planned_date: r.PLANNED_DATE || r.VISIT_DATE,
+        status: 'VISITED',
+        visit_id: r.VISIT_ID,
+        visit_date: r.CHECK_IN_TIME || r.VISIT_DATE,
+        visit_shift: r.VISIT_SHIFT || null,
+        distance_meters: r.DISTANCE_METERS ?? null,
+        remarks: r.REMARKS || null,
+        prescription_count: prescriptions.length,
+        prescriptions,
+      };
+    });
 
     res.json({
       success: true,
