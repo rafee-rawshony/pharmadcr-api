@@ -88,7 +88,7 @@ router.get(
         )
       )`;
 
-      // 1. Fetch active MPOs, today's visit/prescription counts, and active call cycle progress
+      // 1. Fetch active MPOs, today's visit/Rx counts, and persistent call plan progress
       const teamQuery = `SELECT u.mpo_id,
                 u.full_name,
                 t.territory_name,
@@ -103,23 +103,15 @@ router.get(
                 (SELECT COUNT(*)
                  FROM daily_tour_plans tp
                  WHERE tp.mpo_id = u.mpo_id
-                   AND TRUNC(tp.planned_date) = (
-                     SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                   )) AS assigned_chambers,
+                   AND UPPER(tp.status) IN ('PENDING', 'PLANNED')
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM visit_logs vl
+                     WHERE ${visitMatchPredicate}
+                   )) AS pending_chambers,
                 (SELECT COUNT(*)
-                 FROM daily_tour_plans tp
-                 WHERE tp.mpo_id = u.mpo_id
-                   AND TRUNC(tp.planned_date) = (
-                     SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                   )
-                   AND (
-                     UPPER(tp.status) = 'VISITED'
-                     OR EXISTS (
-                       SELECT 1
-                       FROM visit_logs vl
-                       WHERE ${visitMatchPredicate}
-                     )
-                   )) AS visited_chambers
+                 FROM visit_logs vl
+                 WHERE vl.mpo_id = u.mpo_id) AS visited_chambers
          FROM mpo_users u
          LEFT JOIN territories t ON u.territory_id = t.territory_id
          WHERE u.role = 'MPO'
@@ -136,9 +128,9 @@ router.get(
       const teamActivity = teamResult.rows.map((row) => {
         const visits = Number(row.VISIT_COUNT) || 0;
         const prescriptions = Number(row.PRESCRIPTION_COUNT) || 0;
-        const assigned = Number(row.ASSIGNED_CHAMBERS) || 0;
+        const pending = Number(row.PENDING_CHAMBERS) || 0;
         const visited = Number(row.VISITED_CHAMBERS) || 0;
-        const pending = Math.max(0, assigned - visited);
+        const assigned = pending + visited;
 
         totalVisitsToday += visits;
         totalPrescriptionsToday += prescriptions;
@@ -158,7 +150,7 @@ router.get(
         };
       });
 
-      // 2. Fetch active call plans across the team's latest planned cycle
+      // 2. Fetch ONLY active unvisited call plans across all dates (visited chambers auto-unlock)
       const activeCallPlansQuery = `SELECT tp.plan_id,
                 tp.mpo_id,
                 u.full_name AS mpo_name,
@@ -169,16 +161,7 @@ router.get(
                 d.chamber_address,
                 t.territory_name,
                 TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-                CASE
-                  WHEN UPPER(tp.status) = 'VISITED'
-                    OR EXISTS (
-                      SELECT 1
-                      FROM visit_logs vl
-                      WHERE ${visitMatchPredicate}
-                    )
-                  THEN 'VISITED'
-                  ELSE tp.status
-                END AS status,
+                tp.status,
                 tp.call_notes
          FROM daily_tour_plans tp
          JOIN mpo_users u ON tp.mpo_id = u.mpo_id
@@ -187,10 +170,11 @@ router.get(
          WHERE u.role = 'MPO'
            AND u.is_active = 1
            ${managerFilter}
-           AND TRUNC(tp.planned_date) = (
-             SELECT MAX(TRUNC(tp2.planned_date))
-             FROM daily_tour_plans tp2
-             WHERE tp2.mpo_id = tp.mpo_id
+           AND UPPER(tp.status) IN ('PENDING', 'PLANNED')
+           AND NOT EXISTS (
+             SELECT 1
+             FROM visit_logs vl
+             WHERE ${visitMatchPredicate}
            )
          ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`;
 
@@ -251,13 +235,44 @@ router.get(
 
 // ============================================================================
 // 0B. GET /api/v1/manager/mpo/:mpoId/call-plan & /mpo/:mpoId/chambers
-//     Detailed Visited (COMPLETED) vs Not Visited (PENDING) chamber breakdown
+//     Persistent visited history from visit_logs + carry-over pending plans
+//     Supports optional ?period=all|today|week|month (defaults to 'all')
 // ============================================================================
+const VALID_PERIOD_FILTERS = ['all', 'today', 'week', 'month'];
+
+function getPeriodCondition(period) {
+  switch (period) {
+    case 'today':
+      return 'AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)';
+    case 'week':
+      return 'AND TRUNC(vl.visit_date) >= TRUNC(SYSDATE) - 6';
+    case 'month':
+      return 'AND TRUNC(vl.visit_date) >= TRUNC(SYSDATE) - 29';
+    default:
+      return '';
+  }
+}
+
 async function handleGetMpoCallPlan(req, res) {
   const mpoId = Number(req.params.mpoId);
   if (!Number.isInteger(mpoId) || mpoId <= 0) {
     return res.status(400).json({ success: false, message: 'Invalid mpoId parameter' });
   }
+
+  const rawPeriod = req.query?.period;
+  const period =
+    rawPeriod === undefined || rawPeriod === ''
+      ? 'all'
+      : String(rawPeriod).trim().toLowerCase();
+
+  if (!VALID_PERIOD_FILTERS.includes(period)) {
+    return res.status(400).json({
+      success: false,
+      message: `Invalid period. Allowed values: ${VALID_PERIOD_FILTERS.join(', ')}`,
+    });
+  }
+
+  const periodCondition = getPeriodCondition(period);
 
   let conn;
   try {
@@ -268,7 +283,8 @@ async function handleGetMpoCallPlan(req, res) {
       return res.status(check.status).json({ success: false, message: check.message });
     }
 
-    const chambersRes = await conn.execute(
+    // 1. All unvisited PENDING/PLANNED call plan chambers across all dates
+    const pendingRes = await conn.execute(
       `SELECT
          p.plan_id,
          p.doctor_id,
@@ -278,79 +294,104 @@ async function handleGetMpoCallPlan(req, res) {
          d.chamber_address,
          TO_CHAR(p.planned_date, 'YYYY-MM-DD') AS planned_date,
          p.status AS plan_status,
-         v.visit_id,
-         TO_CHAR(v.visit_date, 'YYYY-MM-DD HH24:MI') AS visit_date,
-         v.visit_shift,
-         v.distance_meters,
-         v.remarks,
-         (SELECT COUNT(*)
-          FROM prescription_captures pc
-          WHERE pc.mpo_id = p.mpo_id
-            AND pc.doctor_id = p.doctor_id
-            AND TRUNC(CAST(pc.capture_time AS DATE)) >= TRUNC(p.planned_date)) AS prescription_count
+         p.call_notes
        FROM daily_tour_plans p
        JOIN doctors d ON p.doctor_id = d.doctor_id
-       OUTER APPLY (
-         SELECT vl.visit_id, vl.visit_date, vl.visit_shift, vl.distance_meters, vl.remarks
-         FROM visit_logs vl
-         WHERE vl.plan_id = p.plan_id
-            OR (
-              vl.plan_id IS NULL
-              AND vl.mpo_id = p.mpo_id
-              AND vl.doctor_id = p.doctor_id
-              AND TRUNC(vl.visit_date) >= TRUNC(p.planned_date)
-            )
-         ORDER BY vl.visit_date DESC
-         FETCH FIRST 1 ROW ONLY
-       ) v
        WHERE p.mpo_id = :mpoId
-         AND TRUNC(p.planned_date) = (
-           SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = :mpoId
+         AND UPPER(p.status) IN ('PENDING', 'PLANNED')
+         AND NOT EXISTS (
+           SELECT 1
+           FROM visit_logs vl
+           WHERE vl.plan_id = p.plan_id
+              OR (
+                vl.plan_id IS NULL
+                AND vl.mpo_id = p.mpo_id
+                AND vl.doctor_id = p.doctor_id
+                AND TRUNC(vl.visit_date) >= TRUNC(p.planned_date)
+              )
          )
-       ORDER BY d.full_name ASC`,
+       ORDER BY p.planned_date DESC, d.full_name ASC`,
       { mpoId },
       { outFormat: oracledb.OUT_FORMAT_OBJECT }
     );
 
-    const visitedChambers = [];
-    const notVisitedChambers = [];
+    // 2. Persistent visited history directly from visit_logs
+    const visitedRes = await conn.execute(
+      `SELECT
+         vl.visit_id,
+         vl.plan_id,
+         vl.doctor_id,
+         d.title,
+         d.full_name AS doctor_name,
+         d.specialty,
+         d.chamber_address,
+         TO_CHAR(p.planned_date, 'YYYY-MM-DD') AS planned_date,
+         TO_CHAR(vl.visit_date, 'YYYY-MM-DD') AS visit_date,
+         TO_CHAR(vl.check_in_time, 'YYYY-MM-DD HH24:MI') AS check_in_time,
+         vl.visit_shift,
+         vl.distance_meters,
+         vl.remarks,
+         (SELECT COUNT(*)
+          FROM prescription_captures pc
+          WHERE pc.mpo_id = vl.mpo_id
+            AND pc.doctor_id = vl.doctor_id
+            AND (
+              pc.visit_id = vl.visit_id
+              OR TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(vl.visit_date)
+            )) AS prescription_count
+       FROM visit_logs vl
+       JOIN doctors d ON vl.doctor_id = d.doctor_id
+       LEFT JOIN daily_tour_plans p ON vl.plan_id = p.plan_id
+       WHERE vl.mpo_id = :mpoId
+         ${periodCondition}
+       ORDER BY vl.visit_date DESC, vl.check_in_time DESC`,
+      { mpoId },
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
 
-    for (const r of chambersRes.rows) {
-      const isVisited = r.VISIT_ID !== null || String(r.PLAN_STATUS).toUpperCase() === 'VISITED';
-      const fullName = formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME);
+    const notVisitedChambers = pendingRes.rows.map((r) => ({
+      plan_id: r.PLAN_ID,
+      doctor_id: r.DOCTOR_ID,
+      doctor_name: formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME),
+      specialty: r.SPECIALTY,
+      chamber_address: r.CHAMBER_ADDRESS,
+      planned_date: r.PLANNED_DATE,
+      status: 'PENDING',
+      call_notes: r.CALL_NOTES || null,
+      visit_id: null,
+      visit_date: null,
+      visit_shift: null,
+      distance_meters: null,
+      remarks: null,
+      prescription_count: 0,
+    }));
 
-      const item = {
-        plan_id: r.PLAN_ID,
-        doctor_id: r.DOCTOR_ID,
-        doctor_name: fullName,
-        specialty: r.SPECIALTY,
-        chamber_address: r.CHAMBER_ADDRESS,
-        planned_date: r.PLANNED_DATE,
-        status: isVisited ? 'VISITED' : 'PENDING',
-        visit_id: r.VISIT_ID || null,
-        visit_date: r.VISIT_DATE || null,
-        visit_shift: r.VISIT_SHIFT || null,
-        distance_meters: r.DISTANCE_METERS ?? null,
-        remarks: r.REMARKS || null,
-        prescription_count: Number(r.PRESCRIPTION_COUNT || 0),
-      };
-
-      if (isVisited) {
-        visitedChambers.push(item);
-      } else {
-        notVisitedChambers.push(item);
-      }
-    }
+    const visitedChambers = visitedRes.rows.map((r) => ({
+      plan_id: r.PLAN_ID ?? null,
+      doctor_id: r.DOCTOR_ID,
+      doctor_name: formatDoctorDisplayName(r.TITLE, r.DOCTOR_NAME),
+      specialty: r.SPECIALTY,
+      chamber_address: r.CHAMBER_ADDRESS,
+      planned_date: r.PLANNED_DATE || r.VISIT_DATE,
+      status: 'VISITED',
+      visit_id: r.VISIT_ID,
+      visit_date: r.CHECK_IN_TIME || r.VISIT_DATE,
+      visit_shift: r.VISIT_SHIFT || null,
+      distance_meters: r.DISTANCE_METERS ?? null,
+      remarks: r.REMARKS || null,
+      prescription_count: Number(r.PRESCRIPTION_COUNT || 0),
+    }));
 
     res.json({
       success: true,
+      period,
       mpo: {
         mpo_id: check.mpo.MPO_ID,
         username: check.mpo.SAP_EMPLOYEE_CODE,
         full_name: check.mpo.FULL_NAME,
       },
       summary: {
-        total_assigned: chambersRes.rows.length,
+        total_assigned: visitedChambers.length + notVisitedChambers.length,
         visited_count: visitedChambers.length,
         not_visited_count: notVisitedChambers.length,
       },
@@ -714,15 +755,28 @@ async function handleAssignCallPlans(req, res) {
         throw new Error(`Enlisted doctor chamber with ID ${docId} not found`);
       }
 
-      // Chamber-locking check: skip doctors already assigned on this date or active in PENDING/PLANNED cycle
+      // Chamber-locking check: lock doctors already planned on this date or active without a matching visit
       const activeLockCheck = await connection.execute(
         `SELECT COUNT(*) AS cnt
-         FROM daily_tour_plans
-         WHERE mpo_id = :mpo_id
-           AND doctor_id = :doctor_id
+         FROM daily_tour_plans tp
+         WHERE tp.mpo_id = :mpo_id
+           AND tp.doctor_id = :doctor_id
            AND (
-             TRUNC(planned_date) = TRUNC(:planned_date)
-             OR UPPER(status) IN ('PENDING', 'PLANNED')
+             TRUNC(tp.planned_date) = TRUNC(:planned_date)
+             OR (
+               UPPER(tp.status) IN ('PENDING', 'PLANNED')
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM visit_logs vl
+                 WHERE vl.plan_id = tp.plan_id
+                    OR (
+                      vl.plan_id IS NULL
+                      AND vl.mpo_id = tp.mpo_id
+                      AND vl.doctor_id = tp.doctor_id
+                      AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
+                    )
+               )
+             )
            )`,
         { mpo_id: targetMpoId, doctor_id: docId, planned_date: parsedDate }
       );

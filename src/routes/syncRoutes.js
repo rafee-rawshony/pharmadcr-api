@@ -241,12 +241,37 @@ router.get('/master-data', authenticateToken, async (req, res) => {
        FROM daily_tour_plans tp
        JOIN doctors d ON tp.doctor_id = d.doctor_id
        WHERE tp.mpo_id = :mpo_id
-         AND TRUNC(tp.planned_date) = (
-           SELECT MAX(TRUNC(planned_date))
-           FROM daily_tour_plans
-           WHERE mpo_id = :mpo_id
+         AND (
+           (
+             UPPER(tp.status) IN ('PENDING', 'PLANNED')
+             AND NOT EXISTS (
+               SELECT 1
+               FROM visit_logs vl
+               WHERE vl.plan_id = tp.plan_id
+                  OR (
+                    vl.plan_id IS NULL
+                    AND vl.mpo_id = tp.mpo_id
+                    AND vl.doctor_id = tp.doctor_id
+                    AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
+                  )
+             )
+           )
+           OR EXISTS (
+             SELECT 1
+             FROM visit_logs vl
+             WHERE TRUNC(vl.visit_date) = TRUNC(SYSDATE)
+               AND (
+                 vl.plan_id = tp.plan_id
+                 OR (
+                   vl.plan_id IS NULL
+                   AND vl.mpo_id = tp.mpo_id
+                   AND vl.doctor_id = tp.doctor_id
+                   AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
+                 )
+               )
+           )
          )
-       ORDER BY tp.plan_id ASC`,
+       ORDER BY tp.planned_date DESC, tp.plan_id ASC`,
       { mpo_id }
     );
 
