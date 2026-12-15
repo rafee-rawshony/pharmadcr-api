@@ -336,8 +336,10 @@ router.post('/visits', authenticateToken, async (req, res) => {
 
         const visitDateObj = parseDateValue(visit.visit_date, 'visit_date', true);
         const visitShift = parseVisitShift(visit.visit_shift);
-        const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
-        const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
+        const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time') || visitDateObj || new Date();
+        const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time') || checkInObj;
+        const checkInLat = toNullableNumber(visit.check_in_lat) ?? 0;
+        const checkInLng = toNullableNumber(visit.check_in_lng) ?? 0;
 
         // Resolve active call plan ID when client omits plan_id
         let resolvedPlanId =
@@ -379,8 +381,8 @@ router.post('/visits', authenticateToken, async (req, res) => {
             visit_shift: visitShift,
             check_in_time: checkInObj,
             check_out_time: checkOutObj,
-            check_in_lat: toNullableNumber(visit.check_in_lat),
-            check_in_lng: toNullableNumber(visit.check_in_lng),
+            check_in_lat: checkInLat,
+            check_in_lng: checkInLng,
             distance_meters: toNullableNumber(visit.distance_meters),
             remarks: visit.remarks || null,
             gift_image_url: isNonEmptyString(visit.gift_image_url)
@@ -634,7 +636,14 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           continue;
         }
 
-        const captureTimeObj = parseDateValue(rx.capture_time, 'capture_time') || new Date();
+        if (!isNonEmptyString(rx.image_url)) {
+          throw new Error('image_url is required');
+        }
+
+        const captureTimeObj =
+          parseDateValue(rx.capture_time ?? rx.capture_date, 'capture_time') || new Date();
+        const captureLat = toNullableNumber(rx.capture_lat ?? rx.latitude) ?? 0;
+        const captureLng = toNullableNumber(rx.capture_lng ?? rx.longitude) ?? 0;
 
         // Verify that the MPO logged a visit to this Doctor during the current active tour_plan cycle
         const visitCheck = await connection.execute(
@@ -677,10 +686,10 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             doctor_id: rx.doctor_id,
             visit_id: rx.visit_id ?? null,
             pharmacy_name: rx.pharmacy_name || null,
-            image_url: rx.image_url || null,
+            image_url: rx.image_url.trim(),
             capture_time: captureTimeObj,
-            capture_lat: toNullableNumber(rx.capture_lat),
-            capture_lng: toNullableNumber(rx.capture_lng),
+            capture_lat: captureLat,
+            capture_lng: captureLng,
           },
           { autoCommit: false }
         );
