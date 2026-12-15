@@ -77,67 +77,55 @@ router.get(
     try {
       connection = await getConnection();
 
-      // 1. Fetch active MPOs, today's visit/prescription counts, and active tour cycle chamber progress
-      const teamQuery = isAdmin
-        ? `SELECT u.mpo_id,
-                  u.full_name,
-                  t.territory_name,
-                  (SELECT COUNT(*)
-                   FROM visit_logs vl
-                   WHERE vl.mpo_id = u.mpo_id
-                     AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS visit_count,
-                  (SELECT COUNT(*)
-                   FROM prescription_captures pc
-                   WHERE pc.mpo_id = u.mpo_id
-                     AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS prescription_count,
-                  (SELECT COUNT(*)
-                   FROM daily_tour_plans tp
-                   WHERE tp.mpo_id = u.mpo_id
-                     AND TRUNC(tp.planned_date) = (
-                       SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                     )) AS assigned_chambers,
-                  (SELECT COUNT(*)
-                   FROM daily_tour_plans tp
-                   WHERE tp.mpo_id = u.mpo_id
-                     AND UPPER(tp.status) = 'VISITED'
-                     AND TRUNC(tp.planned_date) = (
-                       SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                     )) AS visited_chambers
-           FROM mpo_users u
-           LEFT JOIN territories t ON u.territory_id = t.territory_id
-           WHERE u.role = 'MPO'
-             AND u.is_active = 1
-           ORDER BY u.full_name ASC`
-        : `SELECT u.mpo_id,
-                  u.full_name,
-                  t.territory_name,
-                  (SELECT COUNT(*)
-                   FROM visit_logs vl
-                   WHERE vl.mpo_id = u.mpo_id
-                     AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS visit_count,
-                  (SELECT COUNT(*)
-                   FROM prescription_captures pc
-                   WHERE pc.mpo_id = u.mpo_id
-                     AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS prescription_count,
-                  (SELECT COUNT(*)
-                   FROM daily_tour_plans tp
-                   WHERE tp.mpo_id = u.mpo_id
-                     AND TRUNC(tp.planned_date) = (
-                       SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                     )) AS assigned_chambers,
-                  (SELECT COUNT(*)
-                   FROM daily_tour_plans tp
-                   WHERE tp.mpo_id = u.mpo_id
-                     AND UPPER(tp.status) = 'VISITED'
-                     AND TRUNC(tp.planned_date) = (
-                       SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
-                     )) AS visited_chambers
-           FROM mpo_users u
-           LEFT JOIN territories t ON u.territory_id = t.territory_id
-           WHERE u.role = 'MPO'
-             AND u.is_active = 1
-             AND u.manager_id = :manager_id
-           ORDER BY u.full_name ASC`;
+      const managerFilter = isAdmin ? '' : 'AND u.manager_id = :manager_id';
+      const visitMatchPredicate = `(
+        vl.plan_id = tp.plan_id
+        OR (
+          vl.plan_id IS NULL
+          AND vl.mpo_id = tp.mpo_id
+          AND vl.doctor_id = tp.doctor_id
+          AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
+        )
+      )`;
+
+      // 1. Fetch active MPOs, today's visit/prescription counts, and active call cycle progress
+      const teamQuery = `SELECT u.mpo_id,
+                u.full_name,
+                t.territory_name,
+                (SELECT COUNT(*)
+                 FROM visit_logs vl
+                 WHERE vl.mpo_id = u.mpo_id
+                   AND TRUNC(vl.visit_date) = TRUNC(SYSDATE)) AS visit_count,
+                (SELECT COUNT(*)
+                 FROM prescription_captures pc
+                 WHERE pc.mpo_id = u.mpo_id
+                   AND TRUNC(CAST(pc.capture_time AS DATE)) = TRUNC(SYSDATE)) AS prescription_count,
+                (SELECT COUNT(*)
+                 FROM daily_tour_plans tp
+                 WHERE tp.mpo_id = u.mpo_id
+                   AND TRUNC(tp.planned_date) = (
+                     SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
+                   )) AS assigned_chambers,
+                (SELECT COUNT(*)
+                 FROM daily_tour_plans tp
+                 WHERE tp.mpo_id = u.mpo_id
+                   AND TRUNC(tp.planned_date) = (
+                     SELECT MAX(TRUNC(planned_date)) FROM daily_tour_plans WHERE mpo_id = u.mpo_id
+                   )
+                   AND (
+                     UPPER(tp.status) = 'VISITED'
+                     OR EXISTS (
+                       SELECT 1
+                       FROM visit_logs vl
+                       WHERE ${visitMatchPredicate}
+                     )
+                   )) AS visited_chambers
+         FROM mpo_users u
+         LEFT JOIN territories t ON u.territory_id = t.territory_id
+         WHERE u.role = 'MPO'
+           AND u.is_active = 1
+           ${managerFilter}
+         ORDER BY u.full_name ASC`;
 
       const teamBinds = isAdmin ? {} : { manager_id: mpo_id };
       const teamResult = await connection.execute(teamQuery, teamBinds);
@@ -171,56 +159,40 @@ router.get(
       });
 
       // 2. Fetch active call plans across the team's latest planned cycle
-      const activeCallPlansQuery = isAdmin
-        ? `SELECT tp.plan_id,
-                  tp.mpo_id,
-                  u.full_name AS mpo_name,
-                  tp.doctor_id,
-                  d.title,
-                  d.full_name AS doctor_name,
-                  d.specialty,
-                  d.chamber_address,
-                  t.territory_name,
-                  TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-                  tp.status,
-                  tp.call_notes
-           FROM daily_tour_plans tp
-           JOIN mpo_users u ON tp.mpo_id = u.mpo_id
-           JOIN doctors d ON tp.doctor_id = d.doctor_id
-           LEFT JOIN territories t ON d.territory_id = t.territory_id
-           WHERE u.role = 'MPO'
-             AND u.is_active = 1
-             AND TRUNC(tp.planned_date) = (
-               SELECT MAX(TRUNC(tp2.planned_date))
-               FROM daily_tour_plans tp2
-               WHERE tp2.mpo_id = tp.mpo_id
-             )
-           ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`
-        : `SELECT tp.plan_id,
-                  tp.mpo_id,
-                  u.full_name AS mpo_name,
-                  tp.doctor_id,
-                  d.title,
-                  d.full_name AS doctor_name,
-                  d.specialty,
-                  d.chamber_address,
-                  t.territory_name,
-                  TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-                  tp.status,
-                  tp.call_notes
-           FROM daily_tour_plans tp
-           JOIN mpo_users u ON tp.mpo_id = u.mpo_id
-           JOIN doctors d ON tp.doctor_id = d.doctor_id
-           LEFT JOIN territories t ON d.territory_id = t.territory_id
-           WHERE u.role = 'MPO'
-             AND u.is_active = 1
-             AND u.manager_id = :manager_id
-             AND TRUNC(tp.planned_date) = (
-               SELECT MAX(TRUNC(tp2.planned_date))
-               FROM daily_tour_plans tp2
-               WHERE tp2.mpo_id = tp.mpo_id
-             )
-           ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`;
+      const activeCallPlansQuery = `SELECT tp.plan_id,
+                tp.mpo_id,
+                u.full_name AS mpo_name,
+                tp.doctor_id,
+                d.title,
+                d.full_name AS doctor_name,
+                d.specialty,
+                d.chamber_address,
+                t.territory_name,
+                TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
+                CASE
+                  WHEN UPPER(tp.status) = 'VISITED'
+                    OR EXISTS (
+                      SELECT 1
+                      FROM visit_logs vl
+                      WHERE ${visitMatchPredicate}
+                    )
+                  THEN 'VISITED'
+                  ELSE tp.status
+                END AS status,
+                tp.call_notes
+         FROM daily_tour_plans tp
+         JOIN mpo_users u ON tp.mpo_id = u.mpo_id
+         JOIN doctors d ON tp.doctor_id = d.doctor_id
+         LEFT JOIN territories t ON d.territory_id = t.territory_id
+         WHERE u.role = 'MPO'
+           AND u.is_active = 1
+           ${managerFilter}
+           AND TRUNC(tp.planned_date) = (
+             SELECT MAX(TRUNC(tp2.planned_date))
+             FROM daily_tour_plans tp2
+             WHERE tp2.mpo_id = tp.mpo_id
+           )
+         ORDER BY tp.planned_date DESC, u.full_name ASC, tp.plan_id ASC`;
 
       const activePlansResult = await connection.execute(activeCallPlansQuery, teamBinds);
       const activeCallPlans = activePlansResult.rows.map((row) => ({
@@ -321,9 +293,13 @@ async function handleGetMpoCallPlan(req, res) {
        OUTER APPLY (
          SELECT vl.visit_id, vl.visit_date, vl.visit_shift, vl.distance_meters, vl.remarks
          FROM visit_logs vl
-         WHERE vl.mpo_id = p.mpo_id
-           AND vl.doctor_id = p.doctor_id
-           AND (vl.plan_id = p.plan_id OR TRUNC(vl.visit_date) >= TRUNC(p.planned_date))
+         WHERE vl.plan_id = p.plan_id
+            OR (
+              vl.plan_id IS NULL
+              AND vl.mpo_id = p.mpo_id
+              AND vl.doctor_id = p.doctor_id
+              AND TRUNC(vl.visit_date) >= TRUNC(p.planned_date)
+            )
          ORDER BY vl.visit_date DESC
          FETCH FIRST 1 ROW ONLY
        ) v

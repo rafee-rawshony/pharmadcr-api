@@ -220,7 +220,23 @@ router.get('/master-data', authenticateToken, async (req, res) => {
 
     const callPlanResult = await connection.execute(
       `SELECT tp.plan_id, tp.doctor_id, TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-              tp.status, tp.call_notes, d.title, d.full_name, d.specialty,
+              CASE
+                WHEN UPPER(tp.status) = 'VISITED'
+                  OR EXISTS (
+                    SELECT 1
+                    FROM visit_logs vl
+                    WHERE vl.plan_id = tp.plan_id
+                       OR (
+                         vl.plan_id IS NULL
+                         AND vl.mpo_id = tp.mpo_id
+                         AND vl.doctor_id = tp.doctor_id
+                         AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
+                       )
+                  )
+                THEN 'VISITED'
+                ELSE tp.status
+              END AS status,
+              tp.call_notes, d.title, d.full_name, d.specialty,
               d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng
        FROM daily_tour_plans tp
        JOIN doctors d ON tp.doctor_id = d.doctor_id
@@ -323,7 +339,27 @@ router.post('/visits', authenticateToken, async (req, res) => {
         const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time');
         const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time');
 
-        // Insert main visit log with visit_shift, GPS coordinates, and gift handover photo
+        // Resolve active call plan ID when client omits plan_id
+        let resolvedPlanId =
+          visit.plan_id !== undefined && visit.plan_id !== null && visit.plan_id !== ''
+            ? Number(visit.plan_id)
+            : null;
+
+        if (!Number.isInteger(resolvedPlanId) || resolvedPlanId <= 0) {
+          const activePlanRes = await connection.execute(
+            `SELECT plan_id
+             FROM daily_tour_plans
+             WHERE mpo_id = :mpo_id
+               AND doctor_id = :doctor_id
+               AND UPPER(status) IN ('PENDING', 'PLANNED')
+             ORDER BY planned_date DESC, plan_id DESC
+             FETCH FIRST 1 ROW ONLY`,
+            { mpo_id, doctor_id: visit.doctor_id }
+          );
+          resolvedPlanId = activePlanRes.rows[0]?.PLAN_ID ?? null;
+        }
+
+        // Insert main visit log with visit_shift, linked plan_id, GPS coordinates, and gift photo
         await connection.execute(
           `INSERT INTO visit_logs (
              visit_id, mpo_id, doctor_id, plan_id, visit_date, visit_shift,
@@ -338,7 +374,7 @@ router.post('/visits', authenticateToken, async (req, res) => {
             visit_id: visit.visit_id,
             mpo_id,
             doctor_id: visit.doctor_id,
-            plan_id: visit.plan_id ?? null,
+            plan_id: resolvedPlanId,
             visit_date: visitDateObj,
             visit_shift: visitShift,
             check_in_time: checkInObj,
@@ -440,33 +476,22 @@ router.post('/visits', authenticateToken, async (req, res) => {
           }
         }
 
-        // Mark active tour plan call as VISITED (supports both 'PENDING' and 'PLANNED' statuses)
-        if (visit.plan_id) {
-          await connection.execute(
-            `UPDATE daily_tour_plans
-             SET status = 'VISITED'
-             WHERE plan_id = :plan_id
-               AND mpo_id = :mpo_id`,
-            {
-              plan_id: visit.plan_id,
-              mpo_id,
-            },
-            { autoCommit: false }
-          );
-        } else {
-          await connection.execute(
-            `UPDATE daily_tour_plans
-             SET status = 'VISITED'
-             WHERE mpo_id = :mpo_id
-               AND doctor_id = :doctor_id
-               AND status IN ('PENDING', 'PLANNED')`,
-            {
-              mpo_id,
-              doctor_id: visit.doctor_id,
-            },
-            { autoCommit: false }
-          );
-        }
+        // Immediately mark matching active call plan rows as VISITED
+        await connection.execute(
+          `UPDATE daily_tour_plans
+           SET status = 'VISITED'
+           WHERE mpo_id = :mpoId
+             AND (
+               plan_id = :planId
+               OR (doctor_id = :doctorId AND UPPER(status) IN ('PENDING', 'PLANNED'))
+             )`,
+          {
+            mpoId: mpo_id,
+            planId: resolvedPlanId,
+            doctorId: visit.doctor_id,
+          },
+          { autoCommit: false }
+        );
 
         const doctorName = await getDoctorDisplayName(connection, visit.doctor_id);
         const shiftLabel = visitShift || 'CHAMBER';
