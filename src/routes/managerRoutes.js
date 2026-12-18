@@ -2,8 +2,9 @@ import express from 'express';
 import oracledb from 'oracledb';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
-import { fetchPendingDoctors } from './doctorRoutes.js';
+import { fetchPendingChambers, fetchPendingDoctors } from './doctorRoutes.js';
 import { logActivity, detectSourcePlatform, AUDIT_ACTIONS } from '../utils/auditLogger.js';
+import { handleListVisits } from '../utils/visitHelpers.js';
 
 const router = express.Router();
 
@@ -202,8 +203,11 @@ router.get(
       );
       const pendingTasksCount = Number(tasksResult.rows[0]?.CNT) || 0;
 
-      // 4. Fetch pending doctor enlistment requests
-      const pendingDoctors = await fetchPendingDoctors(connection, req.user);
+      // 4. Fetch pending doctor enlistment requests and pending additional chambers
+      const [pendingDoctors, pendingChambers] = await Promise.all([
+        fetchPendingDoctors(connection, req.user),
+        fetchPendingChambers(connection, req.user),
+      ]);
 
       res.json({
         success: true,
@@ -213,12 +217,14 @@ router.get(
             today_visits: totalVisitsToday,
             today_prescriptions: totalPrescriptionsToday,
             pending_doctors: pendingDoctors.length,
+            pending_chambers: pendingChambers.length,
             pending_tasks: pendingTasksCount,
           },
           team_activity: teamActivity,
           active_call_plans: activeCallPlans,
           active_tour_plans: activeCallPlans,
           pending_doctors: pendingDoctors,
+          pending_chambers: pendingChambers,
         },
       });
     } catch (error) {
@@ -500,6 +506,21 @@ router.get(
   authenticateToken,
   authorizeRoles('MANAGER', 'ADMIN'),
   handleGetMpoCallPlan
+);
+
+// GET /api/v1/manager/visits & /calls - Web Portal Doctor Call Log
+router.get(
+  '/visits',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  handleListVisits
+);
+
+router.get(
+  '/calls',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  handleListVisits
 );
 
 // ============================================================================

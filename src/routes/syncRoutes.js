@@ -1,66 +1,18 @@
 import express from 'express';
-import multer from 'multer';
-import path from 'path';
-import { v2 as cloudinary } from 'cloudinary';
-import 'dotenv/config';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken } from '../middleware/authMiddleware.js';
 import { logActivity, AUDIT_ACTIONS } from '../utils/auditLogger.js';
+import { fetchReferenceData } from './masterRoutes.js';
+import {
+  isNonEmptyString,
+  normalizeTargetBrands,
+  parseStringArray,
+  toNullableNumber,
+} from '../utils/doctorHelpers.js';
+import { IMAGE_FOLDERS, upload, uploadToCloudinary } from '../utils/uploadHelper.js';
+import { insertSingleVisit, parseDateValue } from '../utils/visitHelpers.js';
 
 const router = express.Router();
-
-const VALID_VISIT_SHIFTS = ['MORNING', 'EVENING'];
-
-// Configure Cloudinary using environment variables
-cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
-});
-
-// Cloudinary folder mapping by image category
-const IMAGE_FOLDERS = {
-  prescription: 'pharmadcr/prescriptions',
-  gift: 'pharmadcr/gifts',
-  nameplate: 'pharmadcr/nameplates',
-};
-
-// Helper: Parse date strings safely
-function parseDateValue(value, fieldName, required = false) {
-  if (value === undefined || value === null || value === '') {
-    if (required) throw new Error(`${fieldName} is required`);
-    return null;
-  }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error(`Invalid date for ${fieldName}`);
-  }
-  return parsed;
-}
-
-// Helper: Convert optional numeric fields cleanly
-function toNullableNumber(value) {
-  if (value === undefined || value === null || value === '') return null;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : null;
-}
-
-// Helper: Validate non-empty strings
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-// Helper: Normalize and validate optional visit_shift ('MORNING' | 'EVENING')
-function parseVisitShift(value) {
-  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
-    return null;
-  }
-  const normalized = String(value).trim().toUpperCase();
-  if (!VALID_VISIT_SHIFTS.includes(normalized)) {
-    throw new Error(`Invalid visit_shift. Allowed values: ${VALID_VISIT_SHIFTS.join(', ')}`);
-  }
-  return normalized;
-}
 
 async function getDoctorDisplayName(connection, doctorId) {
   const res = await connection.execute(
@@ -76,42 +28,6 @@ async function getDoctorDisplayName(connection, doctorId) {
   return fullName.toLowerCase().startsWith(title.toLowerCase())
     ? fullName
     : `${title} ${fullName}`.trim();
-}
-
-// Store uploaded file temporarily in memory buffer (max 5MB, JPG/PNG/WEBP only)
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    const allowedExt = /^\.(jpeg|jpg|png|webp)$/;
-    const allowedMime = /^image\/(jpeg|jpg|png|webp)$/;
-    const isExtValid = allowedExt.test(path.extname(file.originalname).toLowerCase());
-    const isMimeValid = allowedMime.test(file.mimetype.toLowerCase());
-    if (isExtValid && isMimeValid) {
-      cb(null, true);
-    } else {
-      const err = new Error('Only JPG, PNG, or WEBP images are allowed');
-      err.statusCode = 400;
-      cb(err);
-    }
-  },
-});
-
-// Helper: Stream image buffer directly to Cloudinary
-function uploadToCloudinary(fileBuffer, folderName = 'pharmadcr/prescriptions') {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      {
-        folder: folderName,
-        resource_type: 'image',
-      },
-      (error, result) => {
-        if (error) return reject(error);
-        resolve(result);
-      }
-    );
-    stream.end(fileBuffer);
-  });
 }
 
 // ============================================================================
@@ -130,7 +46,11 @@ router.get('/master-data', authenticateToken, async (req, res) => {
     if (role === 'ADMIN') {
       doctorsResult = await connection.execute(
         `SELECT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
-                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.doctor_type, d.doctor_class, d.designation, d.is_qualified,
+                d.specialize_degrees, d.morning_institute, d.gender, d.religion,
+                d.dob_day_month, d.marriage_day_month,
+                COALESCE(d.phone_number, d.mobile) AS phone_number,
+                d.mobile, d.assistant_name, d.assistant_mobile,
                 d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
                 d.visiting_days_hours, d.nameplate_image_url,
                 d.territory_id, t.territory_name, t.area_name
@@ -142,7 +62,11 @@ router.get('/master-data', authenticateToken, async (req, res) => {
     } else if (role === 'MANAGER') {
       doctorsResult = await connection.execute(
         `SELECT DISTINCT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
-                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.doctor_type, d.doctor_class, d.designation, d.is_qualified,
+                d.specialize_degrees, d.morning_institute, d.gender, d.religion,
+                d.dob_day_month, d.marriage_day_month,
+                COALESCE(d.phone_number, d.mobile) AS phone_number,
+                d.mobile, d.assistant_name, d.assistant_mobile,
                 d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
                 d.visiting_days_hours, d.nameplate_image_url,
                 d.territory_id, t.territory_name, t.area_name
@@ -166,7 +90,11 @@ router.get('/master-data', authenticateToken, async (req, res) => {
     } else {
       doctorsResult = await connection.execute(
         `SELECT d.doctor_id, d.bmdc_reg_no, d.title, d.full_name, d.degree, d.specialty,
-                d.doctor_type, d.mobile, d.assistant_name, d.assistant_mobile,
+                d.doctor_type, d.doctor_class, d.designation, d.is_qualified,
+                d.specialize_degrees, d.morning_institute, d.gender, d.religion,
+                d.dob_day_month, d.marriage_day_month,
+                COALESCE(d.phone_number, d.mobile) AS phone_number,
+                d.mobile, d.assistant_name, d.assistant_mobile,
                 d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng,
                 d.visiting_days_hours, d.nameplate_image_url,
                 d.territory_id, t.territory_name, t.area_name
@@ -179,11 +107,58 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       );
     }
 
+    const docIds = doctorsResult.rows.map((r) => r.DOCTOR_ID);
+    const chambersByDoctorId = new Map();
+    if (docIds.length > 0) {
+      const chBinds = {};
+      const chPlaceholders = docIds.map((id, idx) => {
+        const key = `docid${idx}`;
+        chBinds[key] = id;
+        return `:${key}`;
+      });
+      const chRes = await connection.execute(
+        `SELECT dc.*, t.territory_name
+         FROM doctor_chambers dc
+         LEFT JOIN territories t ON dc.territory_id = t.territory_id
+         WHERE dc.doctor_id IN (${chPlaceholders.join(', ')})
+           AND UPPER(dc.status) = 'APPROVED'
+         ORDER BY dc.chamber_id ASC`,
+        chBinds
+      );
+      for (const ch of chRes.rows) {
+        const list = chambersByDoctorId.get(ch.DOCTOR_ID) || [];
+        list.push({
+          chamber_id: ch.CHAMBER_ID,
+          doctor_id: ch.DOCTOR_ID,
+          chamber_type: ch.CHAMBER_TYPE || 'Base/Regular',
+          chamber_name: ch.CHAMBER_NAME || null,
+          chamber_address: ch.CHAMBER_ADDRESS,
+          chamber_phone: ch.CHAMBER_PHONE || null,
+          work_location: ch.WORK_LOCATION || null,
+          territory_id: ch.TERRITORY_ID ?? null,
+          territory_name: ch.TERRITORY_NAME || null,
+          visiting_shift: ch.VISITING_SHIFT || null,
+          visiting_days: ch.VISITING_DAYS || null,
+          patients_per_day: ch.PATIENTS_PER_DAY ?? null,
+          chamber_category: ch.CHAMBER_CATEGORY || null,
+          target_brands: normalizeTargetBrands(ch.TARGET_BRANDS_JSON),
+          chamber_lat: ch.CHAMBER_LAT ?? null,
+          chamber_lng: ch.CHAMBER_LNG ?? null,
+          nameplate_photo_url: ch.NAMEPLATE_PHOTO_URL || null,
+          visiting_card_photo_url: ch.VISITING_CARD_PHOTO_URL || null,
+          status: ch.STATUS,
+        });
+        chambersByDoctorId.set(ch.DOCTOR_ID, list);
+      }
+    }
+
     const doctors = doctorsResult.rows.map((row) => ({
       ...row,
+      specialize_degrees: parseStringArray(row.SPECIALIZE_DEGREES),
       territory_id: row.TERRITORY_ID ?? row.territory_id ?? null,
       territory_name: row.TERRITORY_NAME ?? row.territory_name ?? null,
       area_name: row.AREA_NAME ?? row.area_name ?? null,
+      chambers: chambersByDoctorId.get(row.DOCTOR_ID) || [],
     }));
 
     // Fetch all active medicines for offline search
@@ -287,7 +262,10 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    const activeCallPlan = callPlanResult.rows;
+    const [activeCallPlanRes, referenceData] = await Promise.all([
+      Promise.resolve(callPlanResult.rows),
+      fetchReferenceData(connection),
+    ]);
 
     res.json({
       success: true,
@@ -297,9 +275,13 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         products: productsResult.rows,
         sample_stocks: stockResult.rows,
         gift_items: giftItemsResult.rows,
-        active_call_plan: activeCallPlan,
-        today_tour_plan: activeCallPlan,
+        active_call_plan: activeCallPlanRes,
+        today_tour_plan: activeCallPlanRes,
         doctor_tasks: doctorTasksResult.rows,
+        morning_institutes: referenceData.morning_institutes,
+        territories: referenceData.territories,
+        promotional_items: referenceData.promotional_items,
+        qualification_reference: referenceData.qualification_reference,
       },
     });
   } catch (error) {
@@ -319,7 +301,6 @@ router.get('/master-data', authenticateToken, async (req, res) => {
 //    GPS check-in, Samples, Gifts & Photo
 // ============================================================================
 router.post('/visits', authenticateToken, async (req, res) => {
-  const { mpo_id, role, territory_id } = req.user;
   const { visits } = req.body || {};
 
   if (!Array.isArray(visits) || visits.length === 0) {
@@ -338,205 +319,10 @@ router.post('/visits', authenticateToken, async (req, res) => {
 
     for (const visit of visits) {
       try {
-        if (!visit || typeof visit !== 'object') {
-          throw new Error('Visit item must be an object');
-        }
-        if (!visit.visit_id) {
-          throw new Error('visit_id is required');
-        }
-        if (!visit.doctor_id) {
-          throw new Error('doctor_id is required');
-        }
-
-        // Idempotency check: Skip if visit_id was already synced
-        const existing = await connection.execute(
-          `SELECT COUNT(*) AS cnt FROM visit_logs WHERE visit_id = :visit_id`,
-          { visit_id: visit.visit_id }
-        );
-
-        if (existing.rows[0].CNT > 0) {
-          syncedIds.push(visit.visit_id);
-          continue;
-        }
-
-        const visitDateObj = parseDateValue(visit.visit_date, 'visit_date', true);
-        const visitShift = parseVisitShift(visit.visit_shift);
-        const checkInObj = parseDateValue(visit.check_in_time, 'check_in_time') || visitDateObj || new Date();
-        const checkOutObj = parseDateValue(visit.check_out_time, 'check_out_time') || checkInObj;
-        const checkInLat = toNullableNumber(visit.check_in_lat) ?? 0;
-        const checkInLng = toNullableNumber(visit.check_in_lng) ?? 0;
-
-        // Resolve active call plan ID when client omits plan_id
-        let resolvedPlanId =
-          visit.plan_id !== undefined && visit.plan_id !== null && visit.plan_id !== ''
-            ? Number(visit.plan_id)
-            : null;
-
-        if (!Number.isInteger(resolvedPlanId) || resolvedPlanId <= 0) {
-          const activePlanRes = await connection.execute(
-            `SELECT plan_id
-             FROM daily_tour_plans
-             WHERE mpo_id = :mpo_id
-               AND doctor_id = :doctor_id
-               AND UPPER(status) IN ('PENDING', 'PLANNED')
-             ORDER BY planned_date DESC, plan_id DESC
-             FETCH FIRST 1 ROW ONLY`,
-            { mpo_id, doctor_id: visit.doctor_id }
-          );
-          resolvedPlanId = activePlanRes.rows[0]?.PLAN_ID ?? null;
-        }
-
-        // Insert main visit log with visit_shift, linked plan_id, GPS coordinates, and gift photo
-        await connection.execute(
-          `INSERT INTO visit_logs (
-             visit_id, mpo_id, doctor_id, plan_id, visit_date, visit_shift,
-             check_in_time, check_out_time, check_in_lat, check_in_lng,
-             distance_meters, remarks, gift_image_url, sap_sync_status
-           ) VALUES (
-             :visit_id, :mpo_id, :doctor_id, :plan_id, :visit_date, :visit_shift,
-             :check_in_time, :check_out_time, :check_in_lat, :check_in_lng,
-             :distance_meters, :remarks, :gift_image_url, 'PENDING'
-           )`,
-          {
-            visit_id: visit.visit_id,
-            mpo_id,
-            doctor_id: visit.doctor_id,
-            plan_id: resolvedPlanId,
-            visit_date: visitDateObj,
-            visit_shift: visitShift,
-            check_in_time: checkInObj,
-            check_out_time: checkOutObj,
-            check_in_lat: checkInLat,
-            check_in_lng: checkInLng,
-            distance_meters: toNullableNumber(visit.distance_meters),
-            remarks: visit.remarks || null,
-            gift_image_url: isNonEmptyString(visit.gift_image_url)
-              ? visit.gift_image_url.trim()
-              : null,
-          },
-          { autoCommit: false }
-        );
-
-        // Insert detailed medicines and deduct sample stock
-        if (Array.isArray(visit.items)) {
-          for (const item of visit.items) {
-            if (!item?.product_id) {
-              throw new Error('Visit item product_id is required');
-            }
-            const sampleQty = Math.max(0, Number(item.sample_qty_given) || 0);
-
-            await connection.execute(
-              `INSERT INTO visit_items (
-                 visit_id, product_id, is_detailed, sample_qty_given, gift_item_name
-               ) VALUES (
-                 :visit_id, :product_id, :is_detailed, :sample_qty_given, :gift_item_name
-               )`,
-              {
-                visit_id: visit.visit_id,
-                product_id: item.product_id,
-                is_detailed: item.is_detailed ? 1 : 0,
-                sample_qty_given: sampleQty,
-                gift_item_name: item.gift_item_name || null,
-              },
-              { autoCommit: false }
-            );
-
-            if (sampleQty > 0) {
-              await connection.execute(
-                `UPDATE mpo_sample_stocks
-                 SET available_qty = GREATEST(0, available_qty - :qty)
-                 WHERE mpo_id = :mpo_id AND product_id = :product_id`,
-                {
-                  qty: sampleQty,
-                  mpo_id,
-                  product_id: item.product_id,
-                },
-                { autoCommit: false }
-              );
-            }
-          }
-        }
-
-        // Insert selected promotional/gift items (ignore blank or 0-qty items)
-        if (Array.isArray(visit.gift_items)) {
-          for (const gift of visit.gift_items) {
-            if (!gift || typeof gift !== 'object') continue;
-
-            const qtyGiven = Number(gift.qty_given);
-            if (!Number.isFinite(qtyGiven) || qtyGiven <= 0) {
-              continue; // Skip items left blank or 0 by MPO
-            }
-
-            const giftId = Number(gift.gift_id);
-            if (!Number.isInteger(giftId) || giftId <= 0) {
-              throw new Error('Valid gift_id is required when qty_given > 0');
-            }
-
-            const wholeQty = Math.floor(qtyGiven);
-
-            await connection.execute(
-              `INSERT INTO visit_gift_items (
-                 visit_id, gift_id, qty_given
-               ) VALUES (
-                 :visit_id, :gift_id, :qty_given
-               )`,
-              {
-                visit_id: visit.visit_id,
-                gift_id: giftId,
-                qty_given: wholeQty,
-              },
-              { autoCommit: false }
-            );
-
-            await connection.execute(
-              `UPDATE mpo_gift_stocks
-               SET available_qty = GREATEST(0, available_qty - :qty),
-                   updated_at = SYSTIMESTAMP
-               WHERE mpo_id = :mpo_id AND gift_id = :gift_id`,
-              {
-                qty: wholeQty,
-                mpo_id,
-                gift_id: giftId,
-              },
-              { autoCommit: false }
-            );
-          }
-        }
-
-        // Immediately mark matching active call plan rows as VISITED
-        await connection.execute(
-          `UPDATE daily_tour_plans
-           SET status = 'VISITED'
-           WHERE mpo_id = :mpoId
-             AND (
-               plan_id = :planId
-               OR (doctor_id = :doctorId AND UPPER(status) IN ('PENDING', 'PLANNED'))
-             )`,
-          {
-            mpoId: mpo_id,
-            planId: resolvedPlanId,
-            doctorId: visit.doctor_id,
-          },
-          { autoCommit: false }
-        );
-
-        const doctorName = await getDoctorDisplayName(connection, visit.doctor_id);
-        const shiftLabel = visitShift || 'CHAMBER';
-
-        await logActivity({
-          conn: connection,
-          actorId: mpo_id,
-          actorRole: role,
+        const result = await insertSingleVisit(connection, req.user, visit, {
           sourcePlatform: 'APP',
-          actionType: AUDIT_ACTIONS.DOCTOR_CALL,
-          entityType: 'DOCTOR',
-          entityId: visit.doctor_id,
-          territoryId: territory_id || null,
-          description: `Completed ${shiftLabel} Doctor Call with ${doctorName}`,
         });
-
-        await connection.commit();
-        syncedIds.push(visit.visit_id);
+        syncedIds.push(result.visit_id);
       } catch (visitErr) {
         await safeRollback(connection);
         failedVisits.push({

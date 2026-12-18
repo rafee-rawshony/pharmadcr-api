@@ -11,6 +11,8 @@ import doctorRoutes from './src/routes/doctorRoutes.js';
 import adminRoutes from './src/routes/adminRoutes.js';
 import logRoutes from './src/routes/logRoutes.js';
 import sapRoutes from './src/routes/sapRoutes.js';
+import masterRoutes from './src/routes/masterRoutes.js';
+import visitRoutes from './src/routes/visitRoutes.js';
 
 const app = express();
 
@@ -32,10 +34,12 @@ app.get('/', (req, res) => {
 // Versioned REST API Routes
 // ============================================================================
 app.use('/api/v1/auth', authRoutes);       // Login (with Web MPO block), Password & Profile
+app.use('/api/v1/master', masterRoutes);   // Master Reference Data (Morning Institutes, Qualifications, Products, Gifts)
 app.use('/api/v1/sync', syncRoutes);       // Offline-First Master Data, Visits, Prescriptions & Images
+app.use('/api/v1/visits', visitRoutes);    // Doctor Call Submission & Call Log Queries
 app.use('/api/v1/mpo', mpoRoutes);         // MPO Dashboard, Doctor Requests & Gift Reports
 app.use('/api/v1/manager', managerRoutes); // Manager Dashboard, Per-MPO Chamber Progress & Tour Plans
-app.use('/api/v1/doctors', doctorRoutes);  // Pending Doctor Approvals & Verification
+app.use('/api/v1/doctors', doctorRoutes);  // Doctor Search, Enlistment, Chambers & Approvals
 app.use('/api/v1/admin', adminRoutes);     // Super Admin Territories, Users, Products, Gifts & Stock Allocation
 app.use('/api/v1/logs', logRoutes);        // Unified App & Web Activity / Audit Logs
 app.use('/api/v1/sap', sapRoutes);         // ERP / SAP Integration Sync Endpoints

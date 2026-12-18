@@ -2,31 +2,19 @@ import express from 'express';
 import oracledb from 'oracledb';
 import { getConnection, closeConnection, safeRollback } from '../config/db.js';
 import { authenticateToken, authorizeRoles } from '../middleware/authMiddleware.js';
-import { logActivity } from '../utils/auditLogger.js';
+import { doctorPhotoUpload, handleCreateDoctorOrChamber } from './doctorRoutes.js';
+import {
+  handleCreateVisit,
+  handleListVisits,
+  prescriptionPhotoUpload,
+} from '../utils/visitHelpers.js';
 
 const router = express.Router();
 
-const VALID_DOCTOR_TYPES = ['CORE', 'NON_CORE', 'CATEGORY_A', 'CATEGORY_B', 'CATEGORY_C'];
-const VALID_APPROVAL_STATUSES = ['PENDING', 'ACTIVE', 'REJECTED'];
+const VALID_APPROVAL_STATUSES = ['PENDING', 'ACTIVE', 'APPROVED', 'REJECTED'];
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
-}
-
-function parseOptionalDate(value, fieldName) {
-  if (value === undefined || value === null || value === '') return null;
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error(`Invalid date format for ${fieldName}`);
-  }
-  return parsed;
-}
-
-function parseCoordinate(value, min, max) {
-  if (value === undefined || value === null || value === '') return null;
-  const num = Number(value);
-  if (!Number.isFinite(num) || num < min || num > max) return null;
-  return num;
 }
 
 // GET /api/v1/mpo/dashboard - Summary stats and recent activity for home screen
@@ -133,186 +121,14 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/v1/mpo/doctors - Submit a new doctor request with chamber nameplate photo
-router.post('/doctors', authenticateToken, async (req, res) => {
-  const { mpo_id, role, territory_id } = req.user;
-  const {
-    task_id,
-    bmdc_reg_no,
-    title,
-    full_name,
-    degree,
-    specialty,
-    doctor_type = 'NON_CORE',
-    dob,
-    anniversary_date,
-    mobile,
-    assistant_name,
-    assistant_mobile,
-    hospital_name,
-    chamber_address,
-    chamber_lat,
-    chamber_lng,
-    visiting_days_hours,
-    nameplate_image_url,
-  } = req.body || {};
+// POST /api/v1/mpo/doctors - Submit a new doctor + chamber OR add chamber to existing doctor
+router.post('/doctors', authenticateToken, doctorPhotoUpload, handleCreateDoctorOrChamber);
 
-  // Validate required fields
-  if (
-    !isNonEmptyString(bmdc_reg_no) || !isNonEmptyString(title) || !isNonEmptyString(full_name) ||
-    !isNonEmptyString(degree) || !isNonEmptyString(specialty) || !isNonEmptyString(chamber_address)
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: 'Required doctor fields are missing',
-    });
-  }
-
-  if (!isNonEmptyString(nameplate_image_url)) {
-    return res.status(400).json({
-      success: false,
-      message: 'Doctor chamber nameplate photo (nameplate_image_url) is required',
-    });
-  }
-
-  const parsedLat = parseCoordinate(chamber_lat, -90, 90);
-  const parsedLng = parseCoordinate(chamber_lng, -180, 180);
-  if (parsedLat === null || parsedLng === null) {
-    return res.status(400).json({
-      success: false,
-      message: 'Valid chamber GPS coordinates (chamber_lat, chamber_lng) are required',
-    });
-  }
-
-  const normalizedType = typeof doctor_type === 'string' ? doctor_type.trim().toUpperCase() : '';
-  if (!VALID_DOCTOR_TYPES.includes(normalizedType)) {
-    return res.status(400).json({
-      success: false,
-      message: `Invalid doctor_type. Allowed: ${VALID_DOCTOR_TYPES.join(', ')}`,
-    });
-  }
-
-  let parsedDob = null;
-  let parsedAnniversary = null;
-  try {
-    parsedDob = parseOptionalDate(dob, 'dob');
-    parsedAnniversary = parseOptionalDate(anniversary_date, 'anniversary_date');
-  } catch (dateErr) {
-    return res.status(400).json({
-      success: false,
-      message: dateErr.message,
-    });
-  }
-
-  let connection;
-  try {
-    connection = await getConnection();
-
-    // Prevent duplicate BMDC registration number
-    const existing = await connection.execute(
-      `SELECT doctor_id FROM doctors WHERE UPPER(bmdc_reg_no) = UPPER(:bmdc_reg_no)`,
-      { bmdc_reg_no: bmdc_reg_no.trim() }
-    );
-
-    if (existing.rows.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: 'A doctor with this BMDC registration number already exists',
-      });
-    }
-
-    // Insert doctor as PENDING and return generated doctor_id
-    const insertResult = await connection.execute(
-      `INSERT INTO doctors (
-         bmdc_reg_no, title, full_name, degree, specialty, doctor_type,
-         dob, anniversary_date, mobile, assistant_name, assistant_mobile,
-         hospital_name, chamber_address, chamber_lat, chamber_lng,
-         visiting_days_hours, nameplate_image_url, territory_id,
-         approval_status, created_by_mpo_id
-       ) VALUES (
-         :bmdc_reg_no, :title, :full_name, :degree, :specialty, :doctor_type,
-         :dob, :anniversary_date, :mobile, :assistant_name, :assistant_mobile,
-         :hospital_name, :chamber_address, :chamber_lat, :chamber_lng,
-         :visiting_days_hours, :nameplate_image_url, :territory_id,
-         'PENDING', :created_by_mpo_id
-       ) RETURNING doctor_id INTO :out_doctor_id`,
-      {
-        bmdc_reg_no: bmdc_reg_no.trim().toUpperCase(),
-        title: title.trim(),
-        full_name: full_name.trim(),
-        degree: degree.trim(),
-        specialty: specialty.trim(),
-        doctor_type: normalizedType,
-        dob: parsedDob,
-        anniversary_date: parsedAnniversary,
-        mobile: mobile || null,
-        assistant_name: assistant_name || null,
-        assistant_mobile: assistant_mobile || null,
-        hospital_name: hospital_name || null,
-        chamber_address: chamber_address.trim(),
-        chamber_lat: parsedLat,
-        chamber_lng: parsedLng,
-        visiting_days_hours: visiting_days_hours || null,
-        nameplate_image_url: nameplate_image_url.trim(),
-        territory_id: territory_id ?? 1,
-        created_by_mpo_id: mpo_id,
-        out_doctor_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
-      },
-      { autoCommit: false }
-    );
-
-    const newDoctorId = insertResult.outBinds.out_doctor_id[0];
-
-    if (task_id) {
-      await connection.execute(
-        `UPDATE doctor_discovery_tasks
-         SET status = 'COMPLETED',
-             created_doctor_id = :doctor_id,
-             completed_at = SYSTIMESTAMP
-         WHERE task_id = :task_id
-           AND mpo_id = :mpo_id`,
-        {
-          doctor_id: newDoctorId,
-          task_id: Number(task_id),
-          mpo_id,
-        },
-        { autoCommit: false }
-      );
-    }
-
-    const doctorName = `${title.trim()} ${full_name.trim()}`.trim();
-
-    await logActivity({
-      conn: connection,
-      actorId: mpo_id,
-      actorRole: role,
-      sourcePlatform: 'APP',
-      actionType: 'NEW_DOCTOR_REQUEST',
-      entityType: 'DOCTOR',
-      entityId: newDoctorId,
-      territoryId: territory_id ?? 1,
-      description: `Submitted Doctor Enlistment request for ${doctorName}`,
-    });
-
-    await connection.commit();
-
-    res.status(201).json({
-      success: true,
-      message: 'New doctor request submitted for approval',
-      doctor_id: newDoctorId,
-      approval_status: 'PENDING',
-    });
-  } catch (error) {
-    await safeRollback(connection);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to submit doctor request',
-      error: error.message,
-    });
-  } finally {
-    await closeConnection(connection);
-  }
-});
+// GET & POST Doctor Calls (/api/v1/mpo/visits & /api/v1/mpo/calls)
+router.get('/visits', authenticateToken, handleListVisits);
+router.post('/visits', authenticateToken, prescriptionPhotoUpload, handleCreateVisit);
+router.get('/calls', authenticateToken, handleListVisits);
+router.post('/calls', authenticateToken, prescriptionPhotoUpload, handleCreateVisit);
 
 // GET /api/v1/mpo/doctors - List doctors submitted by this MPO along with approval status & rejection_reason
 router.get('/doctors', authenticateToken, async (req, res) => {
@@ -323,8 +139,11 @@ router.get('/doctors', authenticateToken, async (req, res) => {
     connection = await getConnection();
     const result = await connection.execute(
       `SELECT doctor_id, bmdc_reg_no, title, full_name, degree, specialty,
-              doctor_type, chamber_address, nameplate_image_url,
+              doctor_type, doctor_class, designation,
+              COALESCE(phone_number, mobile) AS phone_number,
+              chamber_address, nameplate_image_url,
               approval_status, rejection_reason,
+              COALESCE(rejection_comment, rejection_reason) AS rejection_comment,
               TO_CHAR(created_at, 'YYYY-MM-DD') AS created_at
        FROM doctors
        WHERE created_by_mpo_id = :mpo_id
@@ -394,13 +213,25 @@ router.patch(
       });
     }
 
-    const rawStatus = req.body?.approval_status;
-    const status = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
+    const rawStatus = req.body?.approval_status ?? req.body?.action;
+    const rawInput = typeof rawStatus === 'string' ? rawStatus.trim().toUpperCase() : '';
 
-    if (!VALID_APPROVAL_STATUSES.includes(status)) {
+    if (!VALID_APPROVAL_STATUSES.includes(rawInput)) {
       return res.status(400).json({
         success: false,
         message: `Invalid approval_status. Allowed: ${VALID_APPROVAL_STATUSES.join(', ')}`,
+      });
+    }
+
+    const status = rawInput === 'APPROVED' ? 'ACTIVE' : rawInput;
+    const chamberStatus = status === 'REJECTED' ? 'REJECTED' : status === 'ACTIVE' ? 'APPROVED' : 'PENDING';
+    const rawComment = req.body?.comment ?? req.body?.rejection_comment ?? req.body?.rejection_reason;
+    const cleanComment = isNonEmptyString(rawComment) ? rawComment.trim() : null;
+
+    if (status === 'REJECTED' && !cleanComment) {
+      return res.status(400).json({
+        success: false,
+        message: 'A rejection comment is required when rejecting a doctor',
       });
     }
 
@@ -410,18 +241,46 @@ router.patch(
 
       const result = await connection.execute(
         `UPDATE doctors
-         SET approval_status = :status, updated_at = SYSTIMESTAMP
+         SET approval_status = :status,
+             rejection_reason = :rejection_reason,
+             rejection_comment = :rejection_comment,
+             updated_at = SYSTIMESTAMP
          WHERE doctor_id = :doctor_id`,
-        { status, doctor_id: doctorId },
-        { autoCommit: true }
+        {
+          status,
+          rejection_reason: status === 'REJECTED' ? cleanComment : null,
+          rejection_comment: status === 'REJECTED' ? cleanComment : null,
+          doctor_id: doctorId,
+        },
+        { autoCommit: false }
       );
 
       if (result.rowsAffected === 0) {
+        await safeRollback(connection);
         return res.status(404).json({
           success: false,
           message: 'Doctor not found',
         });
       }
+
+      if (status === 'ACTIVE' || status === 'REJECTED') {
+        await connection.execute(
+          `UPDATE doctor_chambers
+           SET status = :chamber_status,
+               rejection_comment = :rejection_comment,
+               updated_at = SYSTIMESTAMP
+           WHERE doctor_id = :doctor_id
+             AND UPPER(status) = 'PENDING'`,
+          {
+            chamber_status: chamberStatus,
+            rejection_comment: status === 'REJECTED' ? cleanComment : null,
+            doctor_id: doctorId,
+          },
+          { autoCommit: false }
+        );
+      }
+
+      await connection.commit();
 
       res.json({
         success: true,
@@ -430,6 +289,7 @@ router.patch(
         approval_status: status,
       });
     } catch (error) {
+      await safeRollback(connection);
       res.status(500).json({
         success: false,
         message: 'Failed to update doctor status',
