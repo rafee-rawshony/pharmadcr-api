@@ -16,9 +16,6 @@ An offline-first REST API backend for a **Pharmaceutical Daily Call Report (DCR)
                                                                       │
                                                                       ▼
                                                         [Oracle Autonomous Database]
-                                                                      │
-                                                                      ▼
-                                                         [SAP Sync (/api/v1/sap/*)]
 ```
 
 ---
