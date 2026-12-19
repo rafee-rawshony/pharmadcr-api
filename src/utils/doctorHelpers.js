@@ -119,13 +119,10 @@ export function formatDoctorName(rawName) {
   return `DR. ${cleaned}`;
 }
 
-// BMDC Code: optional when is_qualified = 0; otherwise strip spaces, uppercase, validate ^[ABDF][0-9]{3,6}$
-export function normalizeAndValidateBmdc(rawBmdc, isQualified) {
+// BMDC Code: optional for all doctors; when provided, strip spaces, uppercase, validate ^[ABDF][0-9]{3,6}$
+export function normalizeAndValidateBmdc(rawBmdc) {
   const hasValue = rawBmdc !== undefined && rawBmdc !== null && String(rawBmdc).trim() !== '';
   if (!hasValue) {
-    if (isQualified) {
-      throw new Error('BMDC code is required for qualified doctors');
-    }
     return null;
   }
 

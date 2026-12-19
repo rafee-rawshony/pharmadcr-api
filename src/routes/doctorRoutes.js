@@ -501,7 +501,7 @@ export async function handleCreateDoctorOrChamber(req, res) {
 
 // ============================================================================
 // 0. GET /api/v1/doctors/search?q=&phone=&bmdc=&approved_only=
-//    Duplicate Check & Doctor Search with nested chambers array
+//    Duplicate Check & Doctor Search (OR across q/phone/bmdc, space/dot-insensitive)
 // ============================================================================
 router.get('/search', authenticateToken, async (req, res) => {
   const { q, phone, bmdc, approved_only } = req.query;
@@ -511,33 +511,69 @@ router.get('/search', authenticateToken, async (req, res) => {
   try {
     connection = await getConnection();
 
-    const conditions = ['1 = 1'];
+    const orConditions = [];
     const binds = {};
 
-    if (approvedOnly) {
-      conditions.push(`UPPER(d.approval_status) IN ('ACTIVE', 'APPROVED')`);
-    }
-
     if (isNonEmptyString(q)) {
-      conditions.push(`(
-        LOWER(TRIM(NVL(d.title, '') || ' ' || d.full_name)) LIKE :q_like
-        OR LOWER(d.full_name) LIKE :q_like
-        OR COALESCE(d.phone_number, d.mobile) LIKE :q_like
-        OR UPPER(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', '')) LIKE :q_bmdc
-      )`);
-      binds.q_like = `%${q.trim().toLowerCase()}%`;
-      binds.q_bmdc = `%${q.trim().replace(/\s+/g, '').toUpperCase()}%`;
+      const strippedDr = q.trim().toUpperCase().replace(/^(DR\.?\s*)+/i, '');
+      const normQ = (strippedDr || q.trim().toUpperCase()).replace(/[\s.]+/g, '');
+      const digitsQ = q.replace(/\D/g, '');
+      const bmdcQ = q.trim().replace(/[\s-]+/g, '').toUpperCase();
+
+      const qSubclauses = [];
+      if (normQ) {
+        qSubclauses.push(
+          `REPLACE(REPLACE(UPPER(NVL(d.full_name, '')), ' ', ''), '.', '') LIKE '%' || :normQ || '%'`,
+          `REPLACE(REPLACE(UPPER(NVL(d.title, '') || NVL(d.full_name, '')), ' ', ''), '.', '') LIKE '%' || :normQ || '%'`
+        );
+        binds.normQ = normQ;
+      }
+      if (digitsQ) {
+        qSubclauses.push(
+          `REGEXP_REPLACE(NVL(COALESCE(d.phone_number, d.mobile), ''), '[^0-9]', '') LIKE '%' || :digitsQ || '%'`
+        );
+        binds.digitsQ = digitsQ;
+      }
+      if (bmdcQ) {
+        qSubclauses.push(
+          `UPPER(REPLACE(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', ''), '-', '')) LIKE '%' || :bmdcQ || '%'`
+        );
+        binds.bmdcQ = bmdcQ;
+      }
+
+      if (qSubclauses.length > 0) {
+        orConditions.push(`(${qSubclauses.join(' OR ')})`);
+      }
     }
 
     if (isNonEmptyString(phone)) {
-      conditions.push(`COALESCE(d.phone_number, d.mobile) LIKE :phone_like`);
-      binds.phone_like = `%${phone.trim().replace(/\s+/g, '')}%`;
+      const normPhone = phone.replace(/\D/g, '');
+      if (normPhone) {
+        orConditions.push(
+          `REGEXP_REPLACE(NVL(COALESCE(d.phone_number, d.mobile), ''), '[^0-9]', '') LIKE '%' || :norm_phone || '%'`
+        );
+        binds.norm_phone = normPhone;
+      }
     }
 
     if (isNonEmptyString(bmdc)) {
-      conditions.push(`UPPER(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', '')) LIKE :bmdc_like`);
-      binds.bmdc_like = `%${bmdc.trim().replace(/\s+/g, '').toUpperCase()}%`;
+      const normBmdc = bmdc.replace(/[\s-]+/g, '').toUpperCase();
+      if (normBmdc) {
+        orConditions.push(
+          `UPPER(REPLACE(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', ''), '-', '')) LIKE '%' || :norm_bmdc || '%'`
+        );
+        binds.norm_bmdc = normBmdc;
+      }
     }
+
+    const whereParts = [];
+    if (approvedOnly) {
+      whereParts.push(`UPPER(d.approval_status) IN ('ACTIVE', 'APPROVED')`);
+    }
+    if (orConditions.length > 0) {
+      whereParts.push(`(${orConditions.join(' OR ')})`);
+    }
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
 
     const docsRes = await connection.execute(
       `SELECT d.doctor_id,
@@ -562,7 +598,7 @@ router.get('/search', authenticateToken, async (req, res) => {
               d.approval_status
        FROM doctors d
        LEFT JOIN territories t ON d.territory_id = t.territory_id
-       WHERE ${conditions.join(' AND ')}
+       ${whereClause}
        ORDER BY d.full_name ASC
        FETCH FIRST 50 ROWS ONLY`,
       binds
@@ -617,6 +653,7 @@ router.get('/search', authenticateToken, async (req, res) => {
       category: formatDoctorCategory(row.DOCTOR_TYPE, row.DOCTOR_CLASS),
       territory_id: row.TERRITORY_ID,
       territory_name: row.TERRITORY_NAME || null,
+      status: row.APPROVAL_STATUS,
       approval_status: row.APPROVAL_STATUS,
       chambers: chambersByDoctorId.get(row.DOCTOR_ID) || [],
     }));
