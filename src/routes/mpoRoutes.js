@@ -28,8 +28,7 @@ router.get('/dashboard', authenticateToken, async (req, res) => {
     // Fetch today's counts, remaining sample stock, and remaining gift stock
     const summaryResult = await connection.execute(
       `SELECT
-         (SELECT COUNT(*) FROM daily_tour_plans
-          WHERE mpo_id = :mpo_id AND TRUNC(planned_date) = TRUNC(SYSDATE)) AS today_planned,
+         0 AS today_planned,
          (SELECT COUNT(*) FROM visit_logs
           WHERE mpo_id = :mpo_id AND TRUNC(visit_date) = TRUNC(SYSDATE)) AS today_visited,
          (SELECT COUNT(*) FROM prescription_captures

@@ -444,23 +444,6 @@ export async function handleCreateDoctorOrChamber(req, res) {
       chamberStatus
     );
 
-    if (body.task_id) {
-      await connection.execute(
-        `UPDATE doctor_discovery_tasks
-         SET status = 'COMPLETED',
-             created_doctor_id = :doctor_id,
-             completed_at = SYSTIMESTAMP
-         WHERE task_id = :task_id
-           AND mpo_id = :mpo_id`,
-        {
-          doctor_id: newDoctorId,
-          task_id: Number(body.task_id),
-          mpo_id,
-        },
-        { autoCommit: false }
-      );
-    }
-
     await logActivity({
       conn: connection,
       actorId: mpo_id,

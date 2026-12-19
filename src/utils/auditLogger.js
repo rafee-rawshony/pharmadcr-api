@@ -2,7 +2,6 @@ import { getConnection, closeConnection } from '../config/db.js';
 
 // Standardized Pharma DCR audit action constants
 export const AUDIT_ACTIONS = {
-  CALL_PLAN_ASSIGNED: 'CALL_PLAN_ASSIGNED',
   DOCTOR_CALL: 'DOCTOR_CALL',
   PRESCRIPTION_SUBMITTED: 'PRESCRIPTION_SUBMITTED',
   NEW_DOCTOR_REQUEST: 'NEW_DOCTOR_REQUEST',

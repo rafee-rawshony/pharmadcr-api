@@ -194,79 +194,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
       { mpo_id }
     );
 
-    const callPlanResult = await connection.execute(
-      `SELECT tp.plan_id, tp.doctor_id, TO_CHAR(tp.planned_date, 'YYYY-MM-DD') AS planned_date,
-              CASE
-                WHEN UPPER(tp.status) = 'VISITED'
-                  OR EXISTS (
-                    SELECT 1
-                    FROM visit_logs vl
-                    WHERE vl.plan_id = tp.plan_id
-                       OR (
-                         vl.plan_id IS NULL
-                         AND vl.mpo_id = tp.mpo_id
-                         AND vl.doctor_id = tp.doctor_id
-                         AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
-                       )
-                  )
-                THEN 'VISITED'
-                ELSE tp.status
-              END AS status,
-              tp.call_notes, d.title, d.full_name, d.specialty,
-              d.hospital_name, d.chamber_address, d.chamber_lat, d.chamber_lng
-       FROM daily_tour_plans tp
-       JOIN doctors d ON tp.doctor_id = d.doctor_id
-       WHERE tp.mpo_id = :mpo_id
-         AND (
-           (
-             UPPER(tp.status) IN ('PENDING', 'PLANNED')
-             AND NOT EXISTS (
-               SELECT 1
-               FROM visit_logs vl
-               WHERE vl.plan_id = tp.plan_id
-                  OR (
-                    vl.plan_id IS NULL
-                    AND vl.mpo_id = tp.mpo_id
-                    AND vl.doctor_id = tp.doctor_id
-                    AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
-                  )
-             )
-           )
-           OR EXISTS (
-             SELECT 1
-             FROM visit_logs vl
-             WHERE TRUNC(vl.visit_date) = TRUNC(SYSDATE)
-               AND (
-                 vl.plan_id = tp.plan_id
-                 OR (
-                   vl.plan_id IS NULL
-                   AND vl.mpo_id = tp.mpo_id
-                   AND vl.doctor_id = tp.doctor_id
-                   AND TRUNC(vl.visit_date) >= TRUNC(tp.planned_date)
-                 )
-               )
-           )
-         )
-       ORDER BY tp.planned_date DESC, tp.plan_id ASC`,
-      { mpo_id }
-    );
-
-    const doctorTasksResult = await connection.execute(
-      `SELECT dt.task_id, dt.target_location, dt.doctor_name_hint, dt.instructions,
-              TO_CHAR(dt.due_date, 'YYYY-MM-DD') AS due_date, dt.status,
-              mgr.full_name AS assigned_by_manager
-       FROM doctor_discovery_tasks dt
-       JOIN mpo_users mgr ON dt.manager_id = mgr.mpo_id
-       WHERE dt.mpo_id = :mpo_id
-         AND dt.status = 'PENDING'
-       ORDER BY dt.due_date ASC NULLS LAST, dt.created_at DESC`,
-      { mpo_id }
-    );
-
-    const [activeCallPlanRes, referenceData] = await Promise.all([
-      Promise.resolve(callPlanResult.rows),
-      fetchReferenceData(connection),
-    ]);
+    const referenceData = await fetchReferenceData(connection);
 
     res.json({
       success: true,
@@ -276,9 +204,9 @@ router.get('/master-data', authenticateToken, async (req, res) => {
         products: productsResult.rows,
         sample_stocks: stockResult.rows,
         gift_items: giftItemsResult.rows,
-        active_call_plan: activeCallPlanRes,
-        today_tour_plan: activeCallPlanRes,
-        doctor_tasks: doctorTasksResult.rows,
+        active_call_plan: [],
+        today_tour_plan: [],
+        doctor_tasks: [],
         morning_institutes: referenceData.morning_institutes,
         territories: referenceData.territories,
         promotional_items: referenceData.promotional_items,
@@ -457,30 +385,26 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         const captureLat = toNullableNumber(rx.capture_lat ?? rx.latitude) ?? 0;
         const captureLng = toNullableNumber(rx.capture_lng ?? rx.longitude) ?? 0;
 
-        // Verify that the MPO logged a visit to this Doctor during the current active tour_plan cycle
+        // Verify directly against visit_logs that the MPO logged a visit to this Doctor
         const visitCheck = await connection.execute(
           `SELECT COUNT(*) AS cnt
            FROM visit_logs vl
            WHERE vl.mpo_id = :mpo_id
              AND vl.doctor_id = :doctor_id
-             AND TRUNC(vl.visit_date) >= LEAST(
-               TRUNC(:capture_time),
-               NVL(
-                 (SELECT MAX(TRUNC(tp.planned_date))
-                  FROM daily_tour_plans tp
-                  WHERE tp.mpo_id = :mpo_id),
-                 TRUNC(:capture_time)
-               )
-             ) - 1`,
+             AND (
+               vl.visit_id = :visit_id
+               OR TRUNC(vl.visit_date) >= TRUNC(:capture_time) - 1
+             )`,
           {
             mpo_id,
             doctor_id: rx.doctor_id,
+            visit_id: isNonEmptyString(rx.visit_id) ? rx.visit_id.trim() : null,
             capture_time: captureTimeObj,
           }
         );
 
         if (visitCheck.rows[0].CNT === 0) {
-          throw new Error('Cannot submit Rx capture without a Doctor Call logged in the active call plan cycle');
+          throw new Error('Cannot submit Rx capture without a logged Doctor Call');
         }
 
         // Save prescription header with Cloudinary URL

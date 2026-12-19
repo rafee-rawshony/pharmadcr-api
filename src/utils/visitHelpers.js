@@ -176,31 +176,15 @@ export async function insertSingleVisit(
       ? rawVisit.prescription_photo_url.trim()
       : null);
 
-  // Best-effort link to any existing active tour plan row (never blocks direct calls)
-  let resolvedPlanId = toNullableNumber(rawVisit.plan_id);
-  if (!Number.isInteger(resolvedPlanId) || resolvedPlanId <= 0) {
-    const activePlanRes = await connection.execute(
-      `SELECT plan_id
-       FROM daily_tour_plans
-       WHERE mpo_id = :mpo_id
-         AND doctor_id = :doctor_id
-         AND UPPER(status) IN ('PENDING', 'PLANNED')
-       ORDER BY planned_date DESC, plan_id DESC
-       FETCH FIRST 1 ROW ONLY`,
-      { mpo_id, doctor_id: doctorId }
-    );
-    resolvedPlanId = activePlanRes.rows[0]?.PLAN_ID ?? null;
-  }
-
   await connection.execute(
     `INSERT INTO visit_logs (
-       visit_id, mpo_id, doctor_id, chamber_id, plan_id, visit_date, visit_shift,
+       visit_id, mpo_id, doctor_id, chamber_id, visit_date, visit_shift,
        check_in_time, check_out_time, check_in_lat, check_in_lng,
        gps_location_name, gps_accuracy, gps_timestamp,
        distance_meters, remarks, gift_image_url, prescription_photo_url,
        target_brands_json, promotional_items_json, sap_sync_status
      ) VALUES (
-       :visit_id, :mpo_id, :doctor_id, :chamber_id, :plan_id, :visit_date, :visit_shift,
+       :visit_id, :mpo_id, :doctor_id, :chamber_id, :visit_date, :visit_shift,
        :check_in_time, :check_out_time, :check_in_lat, :check_in_lng,
        :gps_location_name, :gps_accuracy, :gps_timestamp,
        :distance_meters, :remarks, :gift_image_url, :prescription_photo_url,
@@ -211,7 +195,6 @@ export async function insertSingleVisit(
       mpo_id,
       doctor_id: doctorId,
       chamber_id: chamberId,
-      plan_id: resolvedPlanId,
       visit_date: visitDateObj,
       visit_shift: visitShift,
       check_in_time: checkInObj,
@@ -306,23 +289,6 @@ export async function insertSingleVisit(
       { autoCommit: false }
     );
   }
-
-  // Update matching call plan row if one exists
-  await connection.execute(
-    `UPDATE daily_tour_plans
-     SET status = 'VISITED'
-     WHERE mpo_id = :mpoId
-       AND (
-         plan_id = :planId
-         OR (doctor_id = :doctorId AND UPPER(status) IN ('PENDING', 'PLANNED'))
-       )`,
-    {
-      mpoId: mpo_id,
-      planId: resolvedPlanId,
-      doctorId,
-    },
-    { autoCommit: false }
-  );
 
   const doctorName = await getDoctorDisplayName(connection, doctorId);
   const shiftLabel = visitShift || 'CHAMBER';
@@ -443,7 +409,6 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
             dc.chamber_category,
             t.territory_id,
             t.territory_name,
-            vl.plan_id,
             TO_CHAR(vl.visit_date, 'YYYY-MM-DD') AS visit_date,
             TO_CHAR(vl.check_in_time, 'YYYY-MM-DD"T"HH24:MI:SS') AS check_in_time,
             vl.visit_shift,
@@ -538,7 +503,6 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
       chamber_category: row.CHAMBER_CATEGORY || null,
       territory_id: row.TERRITORY_ID ?? null,
       territory_name: row.TERRITORY_NAME || null,
-      plan_id: row.PLAN_ID ?? null,
       visit_date: row.VISIT_DATE,
       check_in_time: row.CHECK_IN_TIME,
       visit_shift: row.VISIT_SHIFT || null,
