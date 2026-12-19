@@ -21,6 +21,8 @@ import {
   parseStringArray,
   resolveDoctorQualification,
   toNullableNumber,
+  validateAndNormalizeTargetBrands,
+  validateChamberPhone,
   validateGpsAccuracy,
   validatePhoneNumber,
 } from '../utils/doctorHelpers.js';
@@ -83,8 +85,8 @@ function mapChamberRow(row) {
   };
 }
 
-// Parse & validate chamber inputs and insert a PENDING row into doctor_chambers
-async function createChamberRecord(connection, req, doctorId, fallbackTerritoryId, defaultChamberType = 'Base/Regular') {
+// Validate chamber inputs, verify territory, and upload photos BEFORE inserting rows
+async function prepareChamberInput(connection, req, fallbackTerritoryId, defaultChamberType = 'Base/Regular') {
   const body = req.body || {};
 
   const chamberAddress = isNonEmptyString(body.chamber_address) ? body.chamber_address.trim() : null;
@@ -108,7 +110,8 @@ async function createChamberRecord(connection, req, doctorId, fallbackTerritoryI
   const territoryId = toNullableNumber(body.territory_id) ?? fallbackTerritoryId ?? 1;
   const terrCheck = await connection.execute(
     `SELECT territory_id FROM territories WHERE territory_id = :territory_id`,
-    { territory_id: territoryId }
+    { territory_id: territoryId },
+    { autoCommit: false }
   );
   if (terrCheck.rows.length === 0) {
     throw new Error(`Territory ID ${territoryId} not found`);
@@ -126,9 +129,12 @@ async function createChamberRecord(connection, req, doctorId, fallbackTerritoryI
   }
   const chamberCategory = computeChamberCategory(patientsPerDay);
 
-  const chamberPhone = validatePhoneNumber(body.chamber_phone, false);
-  const targetBrands = normalizeTargetBrands(body.target_brands ?? body.target_brands_json);
-  const targetBrandsJson = targetBrands.length > 0 ? JSON.stringify(targetBrands) : null;
+  const chamberPhone = validateChamberPhone(body.chamber_phone);
+  const targetBrands = validateAndNormalizeTargetBrands(
+    body.target_brands ?? body.target_brands_json,
+    3
+  );
+  const targetBrandsJson = JSON.stringify(targetBrands);
 
   const lat = parseCoordinate(body.chamber_lat ?? body.gps_lat ?? body.latitude, -90, 90);
   const lng = parseCoordinate(body.chamber_lng ?? body.gps_lng ?? body.longitude, -180, 180);
@@ -166,6 +172,31 @@ async function createChamberRecord(connection, req, doctorId, fallbackTerritoryI
     ? String(body.chamber_name ?? body.hospital_name).trim()
     : null;
 
+  return {
+    chamber_type: chamberType,
+    chamber_name: chamberName,
+    chamber_address: chamberAddress,
+    chamber_phone: chamberPhone,
+    work_location: workLocation,
+    territory_id: territoryId,
+    visiting_shift: visitingShift,
+    visiting_days: visitingDays,
+    visiting_days_hours: visitingDaysHours,
+    patients_per_day: Math.round(patientsPerDay),
+    chamber_category: chamberCategory,
+    target_brands_json: targetBrandsJson,
+    chamber_lat: lat,
+    chamber_lng: lng,
+    gps_location_name: gpsLocationName,
+    gps_accuracy: gpsAccuracy,
+    gps_timestamp: gpsTimestamp,
+    nameplate_photo_url: nameplatePhotoUrl,
+    visiting_card_photo_url: visitingCardPhotoUrl,
+  };
+}
+
+// Insert a validated PENDING row into doctor_chambers
+async function insertChamberRecord(connection, doctorId, chamberData, createdByMpoId) {
   const insertChamber = await connection.execute(
     `INSERT INTO doctor_chambers (
        doctor_id, chamber_type, chamber_name, chamber_address, chamber_phone,
@@ -182,43 +213,16 @@ async function createChamberRecord(connection, req, doctorId, fallbackTerritoryI
      ) RETURNING chamber_id INTO :out_chamber_id`,
     {
       doctor_id: doctorId,
-      chamber_type: chamberType,
-      chamber_name: chamberName,
-      chamber_address: chamberAddress,
-      chamber_phone: chamberPhone,
-      work_location: workLocation,
-      territory_id: territoryId,
-      visiting_shift: visitingShift,
-      visiting_days: visitingDays,
-      visiting_days_hours: visitingDaysHours,
-      patients_per_day: Math.round(patientsPerDay),
-      chamber_category: chamberCategory,
-      target_brands_json: targetBrandsJson,
-      chamber_lat: lat,
-      chamber_lng: lng,
-      gps_location_name: gpsLocationName,
-      gps_accuracy: gpsAccuracy,
-      gps_timestamp: gpsTimestamp,
-      nameplate_photo_url: nameplatePhotoUrl,
-      visiting_card_photo_url: visitingCardPhotoUrl,
-      created_by_mpo_id: req.user.mpo_id,
+      ...chamberData,
+      created_by_mpo_id: createdByMpoId,
       out_chamber_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
     },
     { autoCommit: false }
   );
 
   return {
+    ...chamberData,
     chamber_id: insertChamber.outBinds.out_chamber_id[0],
-    chamber_type: chamberType,
-    chamber_name: chamberName,
-    chamber_address: chamberAddress,
-    chamber_category: chamberCategory,
-    territory_id: territoryId,
-    visiting_days_hours: visitingDaysHours,
-    chamber_lat: lat,
-    chamber_lng: lng,
-    nameplate_photo_url: nameplatePhotoUrl,
-    visiting_card_photo_url: visitingCardPhotoUrl,
   };
 }
 
@@ -251,12 +255,17 @@ export async function handleCreateDoctorOrChamber(req, res) {
       }
 
       const existingDoc = docRes.rows[0];
-      const chamber = await createChamberRecord(
+      const chamberData = await prepareChamberInput(
         connection,
         req,
-        existingDoctorId,
         territory_id ?? existingDoc.TERRITORY_ID,
         'Multiple/Additional'
+      );
+      const chamber = await insertChamberRecord(
+        connection,
+        existingDoctorId,
+        chamberData,
+        mpo_id
       );
 
       const doctorName = buildDisplayName(existingDoc.TITLE, existingDoc.FULL_NAME);
@@ -342,25 +351,15 @@ export async function handleCreateDoctorOrChamber(req, res) {
       }
     }
 
-    // Pre-validate & upload chamber fields + photos BEFORE inserting doctor row
-    const chamberAddr = isNonEmptyString(body.chamber_address) ? body.chamber_address.trim() : null;
-    if (!chamberAddr) {
-      return res.status(400).json({ success: false, message: 'chamber_address is required' });
-    }
+    // Validate chamber fields, territory & photos BEFORE inserting the doctor row
+    const chamberData = await prepareChamberInput(
+      connection,
+      req,
+      territory_id ?? 1,
+      'Base/Regular'
+    );
 
-    const previewLat = parseCoordinate(body.chamber_lat ?? body.gps_lat ?? body.latitude, -90, 90);
-    const previewLng = parseCoordinate(body.chamber_lng ?? body.gps_lng ?? body.longitude, -180, 180);
-    if (previewLat === null || previewLng === null) {
-      return res.status(400).json({
-        success: false,
-        message: 'Valid GPS coordinates (chamber_lat/gps_lat and chamber_lng/gps_lng) are required',
-      });
-    }
-    validateGpsAccuracy(body.gps_accuracy);
-
-    const chamberTerritoryId = toNullableNumber(body.territory_id) ?? territory_id ?? 1;
-
-    // Insert doctor first in the transaction, then chamber record (rolling back both on any failure)
+    // Insert doctor and first chamber atomically in a single transaction
     const docInsert = await connection.execute(
       `INSERT INTO doctors (
          bmdc_reg_no, title, full_name, degree, specialty, doctor_type,
@@ -402,19 +401,13 @@ export async function handleCreateDoctorOrChamber(req, res) {
         assistant_mobile: isNonEmptyString(body.assistant_mobile)
           ? body.assistant_mobile.trim()
           : null,
-        hospital_name: isNonEmptyString(body.chamber_name ?? body.hospital_name)
-          ? String(body.chamber_name ?? body.hospital_name).trim()
-          : null,
-        chamber_address: chamberAddr,
-        chamber_lat: previewLat,
-        chamber_lng: previewLng,
-        visiting_days_hours: isNonEmptyString(body.visiting_days_hours)
-          ? body.visiting_days_hours.trim()
-          : null,
-        nameplate_image_url: isNonEmptyString(body.nameplate_photo_url ?? body.nameplate_image_url)
-          ? String(body.nameplate_photo_url ?? body.nameplate_image_url).trim()
-          : null,
-        territory_id: chamberTerritoryId,
+        hospital_name: chamberData.chamber_name,
+        chamber_address: chamberData.chamber_address,
+        chamber_lat: chamberData.chamber_lat,
+        chamber_lng: chamberData.chamber_lng,
+        visiting_days_hours: chamberData.visiting_days_hours,
+        nameplate_image_url: chamberData.nameplate_photo_url,
+        territory_id: chamberData.territory_id,
         created_by_mpo_id: mpo_id,
         out_doctor_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
       },
@@ -423,26 +416,11 @@ export async function handleCreateDoctorOrChamber(req, res) {
 
     const newDoctorId = docInsert.outBinds.out_doctor_id[0];
 
-    const chamber = await createChamberRecord(
+    const chamber = await insertChamberRecord(
       connection,
-      req,
       newDoctorId,
-      chamberTerritoryId,
-      'Base/Regular'
-    );
-
-    // Sync nameplate_image_url & visiting_days_hours back to doctors row for full legacy compatibility
-    await connection.execute(
-      `UPDATE doctors
-       SET nameplate_image_url = :nameplate_url,
-           visiting_days_hours = COALESCE(visiting_days_hours, :vdh)
-       WHERE doctor_id = :doctor_id`,
-      {
-        nameplate_url: chamber.nameplate_photo_url,
-        vdh: chamber.visiting_days_hours,
-        doctor_id: newDoctorId,
-      },
-      { autoCommit: false }
+      chamberData,
+      mpo_id
     );
 
     if (body.task_id) {
@@ -490,7 +468,9 @@ export async function handleCreateDoctorOrChamber(req, res) {
   } catch (error) {
     await safeRollback(connection);
     const isClientError =
-      /required|invalid|mandatory|limit|cannot|exceeds|not found/i.test(error.message || '');
+      /required|invalid|mandatory|limit|cannot|exceeds|not found|duplicate|allowed|distinct/i.test(
+        error.message || ''
+      );
     return res.status(isClientError ? 400 : 500).json({
       success: false,
       message: error.message || 'Failed to submit doctor or chamber request',

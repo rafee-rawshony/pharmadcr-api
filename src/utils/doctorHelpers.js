@@ -285,15 +285,29 @@ export function normalizeEnumOption(value, allowedList, fieldName, fallback = nu
   return match;
 }
 
+// Validate chamber_phone: mandatory, digits-only check (e.g. ^01[0-9]{9}$ or 7-15 digit phone)
+export function validateChamberPhone(rawPhone) {
+  const hasValue = rawPhone !== undefined && rawPhone !== null && String(rawPhone).trim() !== '';
+  if (!hasValue) {
+    throw new Error('chamber_phone is required');
+  }
+  const cleaned = String(rawPhone).trim();
+  if (!/^[0-9]{7,15}$/.test(cleaned) || (cleaned.startsWith('01') && !/^01[0-9]{9}$/.test(cleaned))) {
+    throw new Error('Invalid chamber_phone. Must contain digits only (e.g., 01712345678)');
+  }
+  return cleaned;
+}
+
 export function normalizeVisitingShift(value, required = false) {
   if (!isNonEmptyString(value)) {
-    if (required) throw new Error('visiting_shift is required (Morning or Evening)');
+    if (required) throw new Error('visiting_shift is required (Morning, Evening, or Both)');
     return null;
   }
   const upper = value.trim().toUpperCase();
   if (upper === 'MORNING') return 'Morning';
   if (upper === 'EVENING') return 'Evening';
-  throw new Error('Invalid visiting_shift. Allowed values: Morning, Evening');
+  if (upper === 'BOTH') return 'Both';
+  throw new Error('Invalid visiting_shift. Allowed values: Morning, Evening, Both');
 }
 
 export function normalizeVisitingDays(value) {
@@ -316,6 +330,12 @@ export function normalizeTargetBrands(raw) {
   const items = safeJsonParseArray(raw);
   return items
     .map((item) => {
+      if (typeof item === 'number' && Number.isFinite(item)) {
+        return { product_id: item, brand_name: null };
+      }
+      if (typeof item === 'string' && item.trim()) {
+        return { product_id: null, brand_name: item.trim() };
+      }
       if (!item || typeof item !== 'object') return null;
       const productId = toNullableNumber(item.product_id ?? item.id);
       const brandName = isNonEmptyString(item.brand_name)
@@ -330,6 +350,66 @@ export function normalizeTargetBrands(raw) {
       };
     })
     .filter(Boolean);
+}
+
+// Strict validator for chamber creation: >= 3 distinct target brands, no duplicates
+export function validateAndNormalizeTargetBrands(raw, minCount = 3) {
+  const rawItems = safeJsonParseArray(raw);
+  if (rawItems.length === 0) {
+    throw new Error(`At least ${minCount} distinct target brands are required`);
+  }
+
+  const normalized = [];
+  const seenIds = new Set();
+  const seenNames = new Set();
+
+  for (const item of rawItems) {
+    let productId = null;
+    let brandName = null;
+
+    if (typeof item === 'number' && Number.isFinite(item) && item > 0) {
+      productId = item;
+    } else if (typeof item === 'string' && item.trim()) {
+      brandName = item.trim();
+    } else if (item && typeof item === 'object') {
+      productId = toNullableNumber(item.product_id ?? item.id);
+      brandName = isNonEmptyString(item.brand_name)
+        ? item.brand_name.trim()
+        : isNonEmptyString(item.name)
+          ? item.name.trim()
+          : null;
+    }
+
+    if (!productId && !brandName) {
+      throw new Error('Invalid target_brands entry. Each item must include product_id or brand_name');
+    }
+
+    if (productId !== null) {
+      if (seenIds.has(productId)) {
+        throw new Error('Duplicate target brands are not allowed in target_brands');
+      }
+      seenIds.add(productId);
+    }
+
+    if (brandName) {
+      const lowerName = brandName.toLowerCase();
+      if (seenNames.has(lowerName)) {
+        throw new Error('Duplicate target brands are not allowed in target_brands');
+      }
+      seenNames.add(lowerName);
+    }
+
+    normalized.push({
+      product_id: productId,
+      brand_name: brandName,
+    });
+  }
+
+  if (normalized.length < minCount) {
+    throw new Error(`At least ${minCount} distinct target brands are required`);
+  }
+
+  return normalized;
 }
 
 export function normalizePromotionalItems(raw) {
