@@ -59,6 +59,47 @@ function buildInClause(values, prefix, bindsObj) {
   });
 }
 
+async function hydratePromoItemNames(connection, itemLists) {
+  const missingIds = new Set();
+  for (const list of itemLists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || isNonEmptyString(item.name)) continue;
+      const giftId = toNullableNumber(item.gift_id ?? item.item_id);
+      if (Number.isInteger(giftId) && giftId > 0) {
+        missingIds.add(giftId);
+      }
+    }
+  }
+  if (missingIds.size === 0) return;
+
+  const binds = {};
+  const placeholders = buildInClause(Array.from(missingIds), 'gid', binds);
+  const res = await connection.execute(
+    `SELECT gift_id, gift_name FROM promotional_items WHERE gift_id IN (${placeholders.join(', ')})`,
+    binds,
+    { outFormat: oracledb.OUT_FORMAT_OBJECT }
+  );
+
+  const nameById = new Map();
+  for (const row of res.rows) {
+    if (isNonEmptyString(row.GIFT_NAME)) {
+      nameById.set(Number(row.GIFT_ID), row.GIFT_NAME.trim());
+    }
+  }
+
+  for (const list of itemLists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || isNonEmptyString(item.name)) continue;
+      const giftId = toNullableNumber(item.gift_id ?? item.item_id);
+      if (Number.isInteger(giftId) && nameById.has(giftId)) {
+        item.name = nameById.get(giftId);
+      }
+    }
+  }
+}
+
 async function getDoctorDisplayName(connection, doctorId) {
   const res = await connection.execute(
     `SELECT title, full_name FROM doctors WHERE doctor_id = :doctor_id`,
@@ -179,6 +220,7 @@ export async function insertSingleVisit(
       rawVisit.promotional_items_json ??
       rawVisit.gift_items
   );
+  await hydratePromoItemNames(connection, [promoItemsInput]);
   const promoItemsJson =
     promoItemsInput.length > 0 ? JSON.stringify(promoItemsInput) : null;
 
@@ -751,6 +793,11 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
       created_at: row.SORT_CREATED_AT,
     };
   });
+
+  await hydratePromoItemNames(
+    connection,
+    visitEntries.map((v) => v.promotional_items)
+  );
 
   return [...visitEntries, ...standaloneEntries]
     .sort((a, b) => new Date(b.created_at || b.check_in_time || 0) - new Date(a.created_at || a.check_in_time || 0))
