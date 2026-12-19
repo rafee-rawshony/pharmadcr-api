@@ -79,6 +79,7 @@ function mapChamberRow(row) {
     gps_timestamp: row.GPS_TIMESTAMP || null,
     nameplate_photo_url: row.NAMEPLATE_PHOTO_URL || null,
     visiting_card_photo_url: row.VISITING_CARD_PHOTO_URL || null,
+    notes: row.NOTES || null,
     status: row.STATUS,
     rejection_comment: row.REJECTION_COMMENT || null,
     created_at: row.CREATED_AT || null,
@@ -171,6 +172,7 @@ async function prepareChamberInput(connection, req, fallbackTerritoryId, default
   const chamberName = isNonEmptyString(body.chamber_name ?? body.hospital_name)
     ? String(body.chamber_name ?? body.hospital_name).trim()
     : null;
+  const notes = isNonEmptyString(body.notes) ? body.notes.trim().slice(0, 500) : null;
 
   return {
     chamber_type: chamberType,
@@ -192,6 +194,7 @@ async function prepareChamberInput(connection, req, fallbackTerritoryId, default
     gps_timestamp: gpsTimestamp,
     nameplate_photo_url: nameplatePhotoUrl,
     visiting_card_photo_url: visitingCardPhotoUrl,
+    notes,
   };
 }
 
@@ -203,13 +206,13 @@ async function insertChamberRecord(connection, doctorId, chamberData, createdByM
        work_location, territory_id, visiting_shift, visiting_days, visiting_days_hours,
        patients_per_day, chamber_category, target_brands_json,
        chamber_lat, chamber_lng, gps_location_name, gps_accuracy, gps_timestamp,
-       nameplate_photo_url, visiting_card_photo_url, status, created_by_mpo_id
+       nameplate_photo_url, visiting_card_photo_url, notes, status, created_by_mpo_id
      ) VALUES (
        :doctor_id, :chamber_type, :chamber_name, :chamber_address, :chamber_phone,
        :work_location, :territory_id, :visiting_shift, :visiting_days, :visiting_days_hours,
        :patients_per_day, :chamber_category, :target_brands_json,
        :chamber_lat, :chamber_lng, :gps_location_name, :gps_accuracy, :gps_timestamp,
-       :nameplate_photo_url, :visiting_card_photo_url, 'PENDING', :created_by_mpo_id
+       :nameplate_photo_url, :visiting_card_photo_url, :notes, 'PENDING', :created_by_mpo_id
      ) RETURNING chamber_id INTO :out_chamber_id`,
     {
       doctor_id: doctorId,
@@ -701,7 +704,8 @@ export async function fetchPendingDoctors(connection, requester) {
             dc.gps_accuracy,
             dc.gps_timestamp,
             dc.nameplate_photo_url,
-            dc.visiting_card_photo_url
+            dc.visiting_card_photo_url,
+            dc.notes
      FROM doctors d
      LEFT JOIN mpo_users u ON d.created_by_mpo_id = u.mpo_id
      LEFT JOIN territories t ON d.territory_id = t.territory_id
@@ -757,6 +761,7 @@ export async function fetchPendingDoctors(connection, requester) {
       nameplate_image_url: nameplateUrl,
       nameplate_photo_url: nameplateUrl,
       visiting_card_photo_url: row.VISITING_CARD_PHOTO_URL || null,
+      notes: row.NOTES || null,
       submitted_by_name: row.SUBMITTED_BY_NAME || null,
       territory_name: row.TERRITORY_NAME || null,
       status: row.APPROVAL_STATUS,

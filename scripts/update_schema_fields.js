@@ -194,6 +194,7 @@ async function runSchemaUpdate() {
           gps_timestamp VARCHAR2(60),
           nameplate_photo_url VARCHAR2(500),
           visiting_card_photo_url VARCHAR2(500),
+          notes VARCHAR2(500),
           status VARCHAR2(20) DEFAULT 'APPROVED' NOT NULL,
           rejection_comment VARCHAR2(500),
           created_by_mpo_id NUMBER,
@@ -222,6 +223,7 @@ async function runSchemaUpdate() {
       await ensureColumn(conn, chamberTableName, 'gps_timestamp', 'VARCHAR2(60)');
       await ensureColumn(conn, chamberTableName, 'nameplate_photo_url', 'VARCHAR2(500)');
       await ensureColumn(conn, chamberTableName, 'visiting_card_photo_url', 'VARCHAR2(500)');
+      await ensureColumn(conn, chamberTableName, 'notes', 'VARCHAR2(500)');
       await ensureColumn(conn, chamberTableName, 'status', "VARCHAR2(20) DEFAULT 'APPROVED'");
       await ensureColumn(conn, chamberTableName, 'rejection_comment', 'VARCHAR2(500)');
       await ensureColumn(conn, chamberTableName, 'created_by_mpo_id', 'NUMBER');

@@ -146,6 +146,7 @@ router.get('/master-data', authenticateToken, async (req, res) => {
           chamber_lng: ch.CHAMBER_LNG ?? null,
           nameplate_photo_url: ch.NAMEPLATE_PHOTO_URL || null,
           visiting_card_photo_url: ch.VISITING_CARD_PHOTO_URL || null,
+          notes: ch.NOTES || null,
           status: ch.STATUS,
         });
         chambersByDoctorId.set(ch.DOCTOR_ID, list);
