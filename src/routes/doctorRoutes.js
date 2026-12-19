@@ -198,8 +198,14 @@ async function prepareChamberInput(connection, req, fallbackTerritoryId, default
   };
 }
 
-// Insert a validated PENDING row into doctor_chambers
-async function insertChamberRecord(connection, doctorId, chamberData, createdByMpoId) {
+// Insert a validated row into doctor_chambers ('APPROVED' for Manager/Admin, 'PENDING' for MPO)
+async function insertChamberRecord(
+  connection,
+  doctorId,
+  chamberData,
+  createdByMpoId,
+  chamberStatus = 'PENDING'
+) {
   const insertChamber = await connection.execute(
     `INSERT INTO doctor_chambers (
        doctor_id, chamber_type, chamber_name, chamber_address, chamber_phone,
@@ -212,11 +218,12 @@ async function insertChamberRecord(connection, doctorId, chamberData, createdByM
        :work_location, :territory_id, :visiting_shift, :visiting_days, :visiting_days_hours,
        :patients_per_day, :chamber_category, :target_brands_json,
        :chamber_lat, :chamber_lng, :gps_location_name, :gps_accuracy, :gps_timestamp,
-       :nameplate_photo_url, :visiting_card_photo_url, :notes, 'PENDING', :created_by_mpo_id
+       :nameplate_photo_url, :visiting_card_photo_url, :notes, :status, :created_by_mpo_id
      ) RETURNING chamber_id INTO :out_chamber_id`,
     {
       doctor_id: doctorId,
       ...chamberData,
+      status: chamberStatus,
       created_by_mpo_id: createdByMpoId,
       out_chamber_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
     },
@@ -225,6 +232,7 @@ async function insertChamberRecord(connection, doctorId, chamberData, createdByM
 
   return {
     ...chamberData,
+    status: chamberStatus,
     chamber_id: insertChamber.outBinds.out_chamber_id[0],
   };
 }
@@ -238,12 +246,16 @@ export async function handleCreateDoctorOrChamber(req, res) {
   const { mpo_id, role, territory_id } = req.user;
   const body = req.body || {};
   const existingDoctorId = toNullableNumber(req.params?.doctorId ?? body.existing_doctor_id);
+  const normalizedRole = String(role || '').trim().toUpperCase();
+  const isAutoApprove = normalizedRole === 'MANAGER' || normalizedRole === 'ADMIN';
+  const doctorApprovalStatus = isAutoApprove ? 'ACTIVE' : 'PENDING';
+  const chamberStatus = isAutoApprove ? 'APPROVED' : 'PENDING';
 
   let connection;
   try {
     connection = await getConnection();
 
-    // Mode 1: Add a new PENDING chamber to an existing doctor without altering doctor fields
+    // Mode 1: Add a new chamber to an existing doctor without altering doctor fields
     if (existingDoctorId !== null) {
       if (!Number.isInteger(existingDoctorId) || existingDoctorId <= 0) {
         return res.status(400).json({ success: false, message: 'Invalid existing_doctor_id' });
@@ -268,7 +280,8 @@ export async function handleCreateDoctorOrChamber(req, res) {
         connection,
         existingDoctorId,
         chamberData,
-        mpo_id
+        mpo_id,
+        chamberStatus
       );
 
       const doctorName = buildDisplayName(existingDoc.TITLE, existingDoc.FULL_NAME);
@@ -277,12 +290,12 @@ export async function handleCreateDoctorOrChamber(req, res) {
         conn: connection,
         actorId: mpo_id,
         actorRole: role,
-        sourcePlatform: detectSourcePlatform(req, 'APP'),
+        sourcePlatform: detectSourcePlatform(req, isAutoApprove ? 'WEB' : 'APP'),
         actionType: AUDIT_ACTIONS.NEW_CHAMBER_REQUEST,
         entityType: 'CHAMBER',
         entityId: chamber.chamber_id,
         territoryId: chamber.territory_id,
-        description: `Proposed new ${chamber.chamber_type} chamber for ${doctorName}`,
+        description: `${isAutoApprove ? 'Created & auto-approved' : 'Proposed'} new ${chamber.chamber_type} chamber for ${doctorName}`,
       });
 
       await connection.commit();
@@ -290,15 +303,18 @@ export async function handleCreateDoctorOrChamber(req, res) {
       return res.status(201).json({
         success: true,
         mode: 'CHAMBER_ADDED',
-        message: 'New chamber submitted for approval',
+        message: isAutoApprove
+          ? 'Chamber added and auto-approved.'
+          : 'New chamber submitted for approval',
         doctor_id: existingDoctorId,
         chamber_id: chamber.chamber_id,
         chamber_category: chamber.chamber_category,
-        status: 'PENDING',
+        status: chamberStatus,
+        auto_approved: isAutoApprove,
       });
     }
 
-    // Mode 2: Create a brand-new Doctor + initial PENDING chamber
+    // Mode 2: Create a brand-new Doctor + initial chamber
     const formattedFullName = formatDoctorName(body.full_name ?? body.doctor_name);
     const phoneNumber = validatePhoneNumber(body.phone_number ?? body.mobile, true);
     const qual = resolveDoctorQualification({
@@ -379,7 +395,7 @@ export async function handleCreateDoctorOrChamber(req, res) {
          :specialize_degrees, :designation, :doctor_class,
          :assistant_name, :assistant_mobile, :hospital_name,
          :chamber_address, :chamber_lat, :chamber_lng, :visiting_days_hours,
-         :nameplate_image_url, :territory_id, 'PENDING', :created_by_mpo_id
+         :nameplate_image_url, :territory_id, :approval_status, :created_by_mpo_id
        ) RETURNING doctor_id INTO :out_doctor_id`,
       {
         bmdc_reg_no: bmdcCode,
@@ -411,6 +427,7 @@ export async function handleCreateDoctorOrChamber(req, res) {
         visiting_days_hours: chamberData.visiting_days_hours,
         nameplate_image_url: chamberData.nameplate_photo_url,
         territory_id: chamberData.territory_id,
+        approval_status: doctorApprovalStatus,
         created_by_mpo_id: mpo_id,
         out_doctor_id: { dir: oracledb.BIND_OUT, type: oracledb.NUMBER },
       },
@@ -423,7 +440,8 @@ export async function handleCreateDoctorOrChamber(req, res) {
       connection,
       newDoctorId,
       chamberData,
-      mpo_id
+      mpo_id,
+      chamberStatus
     );
 
     if (body.task_id) {
@@ -447,12 +465,12 @@ export async function handleCreateDoctorOrChamber(req, res) {
       conn: connection,
       actorId: mpo_id,
       actorRole: role,
-      sourcePlatform: detectSourcePlatform(req, 'APP'),
+      sourcePlatform: detectSourcePlatform(req, isAutoApprove ? 'WEB' : 'APP'),
       actionType: AUDIT_ACTIONS.NEW_DOCTOR_REQUEST,
       entityType: 'DOCTOR',
       entityId: newDoctorId,
       territoryId: chamber.territory_id,
-      description: `Submitted Doctor Enlistment request for ${formattedFullName}`,
+      description: `${isAutoApprove ? 'Created & auto-approved' : 'Submitted'} Doctor Enlistment for ${formattedFullName}`,
     });
 
     await connection.commit();
@@ -460,13 +478,17 @@ export async function handleCreateDoctorOrChamber(req, res) {
     return res.status(201).json({
       success: true,
       mode: 'DOCTOR_CREATED',
-      message: 'New doctor request submitted for approval',
+      message: isAutoApprove
+        ? 'Doctor and chamber created and auto-approved.'
+        : 'New doctor request submitted for approval',
       doctor_id: newDoctorId,
       chamber_id: chamber.chamber_id,
       full_name: formattedFullName,
       doctor_class: qual.doctor_class,
       chamber_category: chamber.chamber_category,
-      approval_status: 'PENDING',
+      approval_status: doctorApprovalStatus,
+      chamber_status: chamberStatus,
+      auto_approved: isAutoApprove,
     });
   } catch (error) {
     await safeRollback(connection);
