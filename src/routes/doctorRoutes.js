@@ -9,6 +9,7 @@ import {
   VALID_RELIGIONS,
   VALID_WORK_LOCATIONS,
   computeChamberCategory,
+  evaluateDoctorDuplicateMatch,
   formatDoctorName,
   isNonEmptyString,
   normalizeAndValidateBmdc,
@@ -500,80 +501,32 @@ export async function handleCreateDoctorOrChamber(req, res) {
 }
 
 // ============================================================================
-// 0. GET /api/v1/doctors/search?q=&phone=&bmdc=&approved_only=
-//    Duplicate Check & Doctor Search (OR across q/phone/bmdc, space/dot-insensitive)
+// 0. GET /api/v1/doctors/search?q=&phone=&approved_only=
+//    Fuzzy Name Similarity (Priority 1) + Phone Match (Priority 2); ignores bmdc
 // ============================================================================
 router.get('/search', authenticateToken, async (req, res) => {
-  const { q, phone, bmdc, approved_only } = req.query;
+  const { q, phone, approved_only } = req.query;
   const approvedOnly = approved_only === 'true' || approved_only === '1';
+
+  const hasQ = isNonEmptyString(q);
+  const hasPhone = isNonEmptyString(phone);
+
+  // Do not match by bmdc or return unbounded doctors when neither q nor phone is provided
+  if (!hasQ && !hasPhone) {
+    return res.json({
+      success: true,
+      total: 0,
+      doctors: [],
+    });
+  }
 
   let connection;
   try {
     connection = await getConnection();
 
-    const orConditions = [];
-    const binds = {};
-
-    if (isNonEmptyString(q)) {
-      const strippedDr = q.trim().toUpperCase().replace(/^(DR\.?\s*)+/i, '');
-      const normQ = (strippedDr || q.trim().toUpperCase()).replace(/[\s.]+/g, '');
-      const digitsQ = q.replace(/\D/g, '');
-      const bmdcQ = q.trim().replace(/[\s-]+/g, '').toUpperCase();
-
-      const qSubclauses = [];
-      if (normQ) {
-        qSubclauses.push(
-          `REPLACE(REPLACE(UPPER(NVL(d.full_name, '')), ' ', ''), '.', '') LIKE '%' || :normQ || '%'`,
-          `REPLACE(REPLACE(UPPER(NVL(d.title, '') || NVL(d.full_name, '')), ' ', ''), '.', '') LIKE '%' || :normQ || '%'`
-        );
-        binds.normQ = normQ;
-      }
-      if (digitsQ) {
-        qSubclauses.push(
-          `REGEXP_REPLACE(NVL(COALESCE(d.phone_number, d.mobile), ''), '[^0-9]', '') LIKE '%' || :digitsQ || '%'`
-        );
-        binds.digitsQ = digitsQ;
-      }
-      if (bmdcQ) {
-        qSubclauses.push(
-          `UPPER(REPLACE(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', ''), '-', '')) LIKE '%' || :bmdcQ || '%'`
-        );
-        binds.bmdcQ = bmdcQ;
-      }
-
-      if (qSubclauses.length > 0) {
-        orConditions.push(`(${qSubclauses.join(' OR ')})`);
-      }
-    }
-
-    if (isNonEmptyString(phone)) {
-      const normPhone = phone.replace(/\D/g, '');
-      if (normPhone) {
-        orConditions.push(
-          `REGEXP_REPLACE(NVL(COALESCE(d.phone_number, d.mobile), ''), '[^0-9]', '') LIKE '%' || :norm_phone || '%'`
-        );
-        binds.norm_phone = normPhone;
-      }
-    }
-
-    if (isNonEmptyString(bmdc)) {
-      const normBmdc = bmdc.replace(/[\s-]+/g, '').toUpperCase();
-      if (normBmdc) {
-        orConditions.push(
-          `UPPER(REPLACE(REPLACE(NVL(d.bmdc_reg_no, ''), ' ', ''), '-', '')) LIKE '%' || :norm_bmdc || '%'`
-        );
-        binds.norm_bmdc = normBmdc;
-      }
-    }
-
-    const whereParts = [];
-    if (approvedOnly) {
-      whereParts.push(`UPPER(d.approval_status) IN ('ACTIVE', 'APPROVED')`);
-    }
-    if (orConditions.length > 0) {
-      whereParts.push(`(${orConditions.join(' OR ')})`);
-    }
-    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const whereClause = approvedOnly
+      ? `WHERE UPPER(d.approval_status) IN ('ACTIVE', 'APPROVED')`
+      : '';
 
     const docsRes = await connection.execute(
       `SELECT d.doctor_id,
@@ -599,12 +552,41 @@ router.get('/search', authenticateToken, async (req, res) => {
        FROM doctors d
        LEFT JOIN territories t ON d.territory_id = t.territory_id
        ${whereClause}
-       ORDER BY d.full_name ASC
-       FETCH FIRST 50 ROWS ONLY`,
-      binds
+       ORDER BY d.full_name ASC`
     );
 
-    const doctorIds = docsRes.rows.map((r) => r.DOCTOR_ID);
+    // Score, filter (nameMatched || phoneMatched), sort by priority, and cap at top 30
+    const scoredMatches = [];
+    for (const row of docsRes.rows) {
+      const displayName = buildDisplayName(row.TITLE, row.FULL_NAME);
+      const match = evaluateDoctorDuplicateMatch(
+        {
+          fullName: row.FULL_NAME,
+          displayName,
+          phoneNumber: row.PHONE_NUMBER,
+        },
+        { rawQ: q, rawPhone: phone }
+      );
+      if (match.matched) {
+        scoredMatches.push({ row, displayName, match });
+      }
+    }
+
+    scoredMatches.sort((a, b) => {
+      if (b.match.priorityTier !== a.match.priorityTier) {
+        return b.match.priorityTier - a.match.priorityTier;
+      }
+      if (b.match.nameScore !== a.match.nameScore) {
+        return b.match.nameScore - a.match.nameScore;
+      }
+      if (b.match.phoneScore !== a.match.phoneScore) {
+        return b.match.phoneScore - a.match.phoneScore;
+      }
+      return a.displayName.localeCompare(b.displayName);
+    });
+
+    const topMatches = scoredMatches.slice(0, 30);
+    const doctorIds = topMatches.map((m) => m.row.DOCTOR_ID);
     const chambersByDoctorId = new Map();
 
     if (doctorIds.length > 0) {
@@ -614,7 +596,10 @@ router.get('/search', authenticateToken, async (req, res) => {
         chBinds[key] = id;
         return `:${key}`;
       });
-      const statusFilter = approvedOnly ? `AND UPPER(dc.status) = 'APPROVED'` : '';
+      // For approved_only=true, keep both APPROVED and PENDING chambers (exclude REJECTED)
+      const statusFilter = approvedOnly
+        ? `AND UPPER(dc.status) IN ('APPROVED', 'PENDING')`
+        : '';
 
       const chRes = await connection.execute(
         `SELECT dc.*, t.territory_name
@@ -633,9 +618,9 @@ router.get('/search', authenticateToken, async (req, res) => {
       }
     }
 
-    const doctors = docsRes.rows.map((row) => ({
+    const doctors = topMatches.map(({ row, displayName }) => ({
       doctor_id: row.DOCTOR_ID,
-      full_name: buildDisplayName(row.TITLE, row.FULL_NAME),
+      full_name: displayName,
       bmdc_code: row.BMDC_REG_NO || null,
       bmdc_reg_no: row.BMDC_REG_NO || null,
       phone_number: row.PHONE_NUMBER || null,

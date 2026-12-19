@@ -355,3 +355,169 @@ export function normalizePromotionalItems(raw) {
     })
     .filter(Boolean);
 }
+
+// ============================================================================
+// Fuzzy Doctor Name Similarity & Priority Scoring Helpers
+// ============================================================================
+
+// Uppercase, strip leading DR./DR, remove all spaces, dots, and hyphens
+export function normalizeName(raw) {
+  if (!isNonEmptyString(raw)) return '';
+  let upper = raw.trim().toUpperCase().replace(/\s+/g, ' ');
+  upper = upper.replace(/^(DR\.?\s*)+/i, '');
+  return upper.replace(/[\s.-]+/g, '');
+}
+
+// Collapse consecutive duplicate letters (e.g., RAFEEHASSAN -> RAFEHASAN)
+export function collapseRepeats(str) {
+  if (!str) return '';
+  return String(str).replace(/(.)\1+/g, '$1');
+}
+
+function extractNameTokens(raw) {
+  if (!isNonEmptyString(raw)) return [];
+  const withoutDr = raw
+    .trim()
+    .toUpperCase()
+    .replace(/^(DR\.?\s*)+/i, '')
+    .trim();
+  return withoutDr
+    .split(/[\s.-]+/)
+    .map((t) => t.replace(/[^A-Z0-9]/g, ''))
+    .filter((t) => t.length >= 3);
+}
+
+function levenshteinDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  let curr = new Array(n + 1);
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+// Normalized Levenshtein similarity between 0.0 and 1.0
+export function similarityScore(a, b) {
+  const s1 = String(a || '');
+  const s2 = String(b || '');
+  if (!s1 && !s2) return 1;
+  if (!s1 || !s2) return 0;
+  const maxLen = Math.max(s1.length, s2.length);
+  return 1 - levenshteinDistance(s1, s2) / maxLen;
+}
+
+function scoreSingleNameVariant(rawDocName, normQ, collapsedQ, qTokens) {
+  const normDoc = normalizeName(rawDocName);
+  if (!normDoc || !normQ) return { matched: false, score: 0 };
+
+  const collapsedDoc = collapseRepeats(normDoc);
+
+  if (normDoc === normQ) {
+    return { matched: true, score: 100 };
+  }
+  if (collapsedDoc === collapsedQ) {
+    return { matched: true, score: 95 };
+  }
+  if (normDoc.includes(normQ) || normQ.includes(normDoc)) {
+    const ratio = Math.min(normQ.length, normDoc.length) / Math.max(normQ.length, normDoc.length, 1);
+    return { matched: true, score: 85 + Math.round(ratio * 10) };
+  }
+  if (collapsedDoc.includes(collapsedQ) || collapsedQ.includes(collapsedDoc)) {
+    const ratio =
+      Math.min(collapsedQ.length, collapsedDoc.length) / Math.max(collapsedQ.length, collapsedDoc.length, 1);
+    return { matched: true, score: 80 + Math.round(ratio * 10) };
+  }
+
+  let bestScore = 0;
+  const fullSim = similarityScore(collapsedDoc, collapsedQ);
+  if (fullSim >= 0.72) {
+    bestScore = Math.max(bestScore, Math.round(fullSim * 80));
+  }
+
+  if (qTokens.length > 0) {
+    const docTokens = extractNameTokens(rawDocName);
+    for (const qt of qTokens) {
+      const cqt = collapseRepeats(qt);
+      for (const dt of docTokens) {
+        const cdt = collapseRepeats(dt);
+        if (cdt === cqt) {
+          bestScore = Math.max(bestScore, 76);
+        } else {
+          const tokenSim = similarityScore(cdt, cqt);
+          if (tokenSim >= 0.8) {
+            bestScore = Math.max(bestScore, Math.round(tokenSim * 75));
+          }
+        }
+      }
+    }
+  }
+
+  return bestScore > 0 ? { matched: true, score: bestScore } : { matched: false, score: 0 };
+}
+
+export function evaluateDoctorDuplicateMatch(
+  { fullName, displayName, phoneNumber },
+  { rawQ, rawPhone }
+) {
+  let nameMatched = false;
+  let nameScore = 0;
+
+  if (isNonEmptyString(rawQ)) {
+    const normQ = normalizeName(rawQ);
+    if (/[A-Z]/.test(normQ)) {
+      const collapsedQ = collapseRepeats(normQ);
+      const qTokens = extractNameTokens(rawQ);
+      const v1 = scoreSingleNameVariant(fullName, normQ, collapsedQ, qTokens);
+      const v2 = scoreSingleNameVariant(displayName, normQ, collapsedQ, qTokens);
+      nameMatched = v1.matched || v2.matched;
+      nameScore = Math.max(v1.score, v2.score);
+    }
+  }
+
+  let phoneMatched = false;
+  let phoneScore = 0;
+  const docDigits = String(phoneNumber || '').replace(/\D/g, '');
+  const phoneCandidates = [];
+  if (isNonEmptyString(rawPhone)) {
+    const pDigits = rawPhone.replace(/\D/g, '');
+    if (pDigits) phoneCandidates.push(pDigits);
+  }
+  if (isNonEmptyString(rawQ)) {
+    const qDigits = rawQ.replace(/\D/g, '');
+    if (qDigits.length >= 5) phoneCandidates.push(qDigits);
+  }
+
+  if (docDigits && phoneCandidates.length > 0) {
+    for (const cand of phoneCandidates) {
+      if (docDigits === cand) {
+        phoneMatched = true;
+        phoneScore = Math.max(phoneScore, 100);
+      } else if (cand.length >= 5 && docDigits.includes(cand)) {
+        phoneMatched = true;
+        phoneScore = Math.max(phoneScore, 80);
+      }
+    }
+  }
+
+  // Priority tiers: 3 = Name+Phone, 2 = Name only (Priority 1), 1 = Phone only (Priority 2)
+  const priorityTier =
+    nameMatched && phoneMatched ? 3 : nameMatched ? 2 : phoneMatched ? 1 : 0;
+
+  return {
+    matched: nameMatched || phoneMatched,
+    priorityTier,
+    nameScore,
+    phoneScore,
+  };
+}
