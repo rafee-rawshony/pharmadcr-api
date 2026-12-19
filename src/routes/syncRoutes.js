@@ -333,8 +333,7 @@ router.post('/upload-prescription-image', authenticateToken, upload.single('imag
 // ============================================================================
 // 4. POST /api/v1/sync/prescriptions
 //    Sync offline prescription captures and tagged medicines in batch.
-//    Auto-links to latest same-day VISIT_LOGS entry if visit_id is omitted,
-//    or saves cleanly as standalone capture (visit_id = NULL) if none exists.
+//    Requires an existing Doctor Call in VISIT_LOGS and >= 1 tagged medicine.
 // ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id, role, territory_id } = req.user;
@@ -381,14 +380,28 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
           throw new Error('image_url is required');
         }
 
+        if (!Array.isArray(rx.items) || rx.items.length < 1) {
+          throw new Error('Please tag at least 1 medicine for each prescription.');
+        }
+
         const captureTimeObj =
           parseDateValue(rx.capture_time ?? rx.capture_date, 'capture_time') || new Date();
         const captureLat = toNullableNumber(rx.capture_lat ?? rx.latitude) ?? 0;
         const captureLng = toNullableNumber(rx.capture_lng ?? rx.longitude) ?? 0;
 
-        // Auto-link to latest same-day Doctor Call when visit_id is omitted (allow standalone NULL otherwise)
-        let resolvedVisitId = isNonEmptyString(rx.visit_id) ? rx.visit_id.trim() : null;
-        if (!resolvedVisitId) {
+        // Enforce Call-First: verify provided visit_id belongs to MPO, or resolve latest same-day call
+        let resolvedVisitId = null;
+        if (isNonEmptyString(rx.visit_id)) {
+          const providedVisitId = rx.visit_id.trim();
+          const ownVisitRes = await connection.execute(
+            `SELECT visit_id
+             FROM visit_logs
+             WHERE visit_id = :visit_id
+               AND mpo_id = :mpo_id`,
+            { visit_id: providedVisitId, mpo_id }
+          );
+          resolvedVisitId = ownVisitRes.rows[0]?.VISIT_ID ?? null;
+        } else {
           const latestVisitRes = await connection.execute(
             `SELECT visit_id
              FROM visit_logs
@@ -404,6 +417,10 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             }
           );
           resolvedVisitId = latestVisitRes.rows[0]?.VISIT_ID ?? null;
+        }
+
+        if (!resolvedVisitId) {
+          throw new Error('Please call this doctor first before submitting a prescription.');
         }
 
         // Save prescription header with Cloudinary URL
