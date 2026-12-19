@@ -15,6 +15,73 @@ import { resolvePhotoUrl, upload } from './uploadHelper.js';
 
 const VALID_VISIT_SHIFTS = ['MORNING', 'EVENING'];
 
+export const VALID_WORK_WITH = [
+  'Area Manager',
+  'Regional Manager',
+  'General Head',
+  'National Sales Manager',
+];
+
+const WORK_WITH_LOOKUP = new Map(
+  VALID_WORK_WITH.map((role) => [role.toLowerCase(), role])
+);
+
+const WORK_WITH_ERROR_MESSAGE = "Please select at least 1 'Work With' person.";
+
+// Parse, normalize, deduplicate, and optionally require Work With selections
+export function parseWorkWithList(raw, { strict = false } = {}) {
+  let rawItems = [];
+
+  if (Array.isArray(raw)) {
+    rawItems = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          rawItems = parsed;
+        } else if (strict) {
+          throw new Error(WORK_WITH_ERROR_MESSAGE);
+        }
+      } catch {
+        if (strict) throw new Error(WORK_WITH_ERROR_MESSAGE);
+      }
+    } else if (trimmed.length > 0) {
+      rawItems = trimmed.split(',');
+    }
+  } else if (strict && raw !== undefined && raw !== null) {
+    throw new Error(WORK_WITH_ERROR_MESSAGE);
+  }
+
+  const deduped = [];
+  const seen = new Set();
+
+  for (const item of rawItems) {
+    if (typeof item !== 'string') {
+      if (strict) throw new Error(WORK_WITH_ERROR_MESSAGE);
+      continue;
+    }
+    const clean = item.trim();
+    if (!clean) continue;
+    const canonical = WORK_WITH_LOOKUP.get(clean.toLowerCase());
+    if (!canonical) {
+      if (strict) throw new Error(WORK_WITH_ERROR_MESSAGE);
+      continue;
+    }
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      deduped.push(canonical);
+    }
+  }
+
+  if (strict && deduped.length === 0) {
+    throw new Error(WORK_WITH_ERROR_MESSAGE);
+  }
+
+  return deduped;
+}
+
 export function parseDateValue(value, fieldName, required = false) {
   if (value === undefined || value === null || value === '') {
     if (required) throw new Error(`${fieldName} is required`);
@@ -224,6 +291,12 @@ export async function insertSingleVisit(
   const promoItemsJson =
     promoItemsInput.length > 0 ? JSON.stringify(promoItemsInput) : null;
 
+  const workWithList = parseWorkWithList(
+    rawVisit.work_with ?? rawVisit.work_with_json,
+    { strict: true }
+  );
+  const workWithJson = JSON.stringify(workWithList);
+
   const prescriptionPhotoUrl =
     uploadedPrescriptionUrl ||
     (isNonEmptyString(rawVisit.prescription_photo_url)
@@ -236,13 +309,13 @@ export async function insertSingleVisit(
        check_in_time, check_out_time, check_in_lat, check_in_lng,
        gps_location_name, gps_accuracy, gps_timestamp,
        distance_meters, remarks, gift_image_url, prescription_photo_url,
-       target_brands_json, promotional_items_json, sap_sync_status
+       target_brands_json, promotional_items_json, work_with_json, sap_sync_status
      ) VALUES (
        :visit_id, :mpo_id, :doctor_id, :chamber_id, :visit_date, :visit_shift,
        :check_in_time, :check_out_time, :check_in_lat, :check_in_lng,
        :gps_location_name, :gps_accuracy, :gps_timestamp,
        :distance_meters, :remarks, :gift_image_url, :prescription_photo_url,
-       :target_brands_json, :promotional_items_json, 'PENDING'
+       :target_brands_json, :promotional_items_json, :work_with_json, 'PENDING'
      )`,
     {
       visit_id: visitId,
@@ -266,6 +339,7 @@ export async function insertSingleVisit(
       prescription_photo_url: prescriptionPhotoUrl,
       target_brands_json: targetBrandsJson,
       promotional_items_json: promoItemsJson,
+      work_with_json: workWithJson,
     },
     { autoCommit: false }
   );
@@ -365,6 +439,7 @@ export async function insertSingleVisit(
     doctor_id: doctorId,
     chamber_id: chamberId,
     visit_shift: visitShift,
+    work_with: workWithList,
     prescription_photo_url: prescriptionPhotoUrl,
     deduplicated: false,
   };
@@ -477,6 +552,7 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
             vl.prescription_photo_url,
             vl.target_brands_json,
             vl.promotional_items_json,
+            vl.work_with_json,
             vl.sap_sync_status,
             vl.sap_doc_number,
             vl.created_at
@@ -689,6 +765,7 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
       rx_count: prescriptions.length,
       target_brands: targetBrands,
       promotional_items: promotionalItems,
+      work_with: parseWorkWithList(row.WORK_WITH_JSON),
       prescriptions,
       sap_sync_status: row.SAP_SYNC_STATUS,
       sap_doc_number: row.SAP_DOC_NUMBER || null,
@@ -731,7 +808,7 @@ export async function handleCreateVisit(req, res) {
   } catch (error) {
     await safeRollback(connection);
     const isClientError =
-      /required|invalid|limit|not found|unapproved|not approved|exceeds/i.test(
+      /required|invalid|limit|not found|unapproved|not approved|exceeds|please select|work with/i.test(
         error.message || ''
       );
     res.status(isClientError ? 400 : 500).json({
