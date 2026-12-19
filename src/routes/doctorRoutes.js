@@ -516,8 +516,8 @@ router.get('/search', authenticateToken, async (req, res) => {
   const hasQ = isNonEmptyString(q);
   const hasPhone = isNonEmptyString(phone);
 
-  // Do not match by bmdc or return unbounded doctors when neither q nor phone is provided
-  if (!hasQ && !hasPhone) {
+  // Duplicate check requires name or phone input; approved_only=true allows returning initial list
+  if (!hasQ && !hasPhone && !approvedOnly) {
     return res.json({
       success: true,
       total: 0,
@@ -560,37 +560,45 @@ router.get('/search', authenticateToken, async (req, res) => {
        ORDER BY d.full_name ASC`
     );
 
-    // Score, filter (nameMatched || phoneMatched), sort by priority, and cap at top 30
-    const scoredMatches = [];
-    for (const row of docsRes.rows) {
-      const displayName = buildDisplayName(row.TITLE, row.FULL_NAME);
-      const match = evaluateDoctorDuplicateMatch(
-        {
-          fullName: row.FULL_NAME,
-          displayName,
-          phoneNumber: row.PHONE_NUMBER,
-        },
-        { rawQ: q, rawPhone: phone }
-      );
-      if (match.matched) {
-        scoredMatches.push({ row, displayName, match });
+    let topMatches;
+    if (!hasQ && !hasPhone && approvedOnly) {
+      topMatches = docsRes.rows.slice(0, 50).map((row) => ({
+        row,
+        displayName: buildDisplayName(row.TITLE, row.FULL_NAME),
+      }));
+    } else {
+      // Score, filter (nameMatched || phoneMatched), sort by priority, and cap at top 30
+      const scoredMatches = [];
+      for (const row of docsRes.rows) {
+        const displayName = buildDisplayName(row.TITLE, row.FULL_NAME);
+        const match = evaluateDoctorDuplicateMatch(
+          {
+            fullName: row.FULL_NAME,
+            displayName,
+            phoneNumber: row.PHONE_NUMBER,
+          },
+          { rawQ: q, rawPhone: phone }
+        );
+        if (match.matched) {
+          scoredMatches.push({ row, displayName, match });
+        }
       }
+
+      scoredMatches.sort((a, b) => {
+        if (b.match.priorityTier !== a.match.priorityTier) {
+          return b.match.priorityTier - a.match.priorityTier;
+        }
+        if (b.match.nameScore !== a.match.nameScore) {
+          return b.match.nameScore - a.match.nameScore;
+        }
+        if (b.match.phoneScore !== a.match.phoneScore) {
+          return b.match.phoneScore - a.match.phoneScore;
+        }
+        return a.displayName.localeCompare(b.displayName);
+      });
+
+      topMatches = scoredMatches.slice(0, 30);
     }
-
-    scoredMatches.sort((a, b) => {
-      if (b.match.priorityTier !== a.match.priorityTier) {
-        return b.match.priorityTier - a.match.priorityTier;
-      }
-      if (b.match.nameScore !== a.match.nameScore) {
-        return b.match.nameScore - a.match.nameScore;
-      }
-      if (b.match.phoneScore !== a.match.phoneScore) {
-        return b.match.phoneScore - a.match.phoneScore;
-      }
-      return a.displayName.localeCompare(b.displayName);
-    });
-
-    const topMatches = scoredMatches.slice(0, 30);
     const doctorIds = topMatches.map((m) => m.row.DOCTOR_ID);
     const chambersByDoctorId = new Map();
 
