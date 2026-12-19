@@ -42,6 +42,23 @@ export function parseVisitShift(value) {
   return normalized;
 }
 
+function formatDoctorDisplayName(title, fullName) {
+  const rawName = String(fullName || '').trim();
+  const rawTitle = String(title || '').trim();
+  if (!rawTitle) return rawName;
+  return rawName.toLowerCase().startsWith(rawTitle.toLowerCase())
+    ? rawName
+    : `${rawTitle} ${rawName}`.trim();
+}
+
+function buildInClause(values, prefix, bindsObj) {
+  return values.map((val, idx) => {
+    const key = `${prefix}${idx}`;
+    bindsObj[key] = val;
+    return `:${key}`;
+  });
+}
+
 async function getDoctorDisplayName(connection, doctorId) {
   const res = await connection.execute(
     `SELECT title, full_name FROM doctors WHERE doctor_id = :doctor_id`,
@@ -50,12 +67,7 @@ async function getDoctorDisplayName(connection, doctorId) {
   if (res.rows.length === 0) {
     return `Doctor #${doctorId}`;
   }
-  const title = String(res.rows[0].TITLE || '').trim();
-  const fullName = String(res.rows[0].FULL_NAME || '').trim();
-  if (!title) return fullName || `Doctor #${doctorId}`;
-  return fullName.toLowerCase().startsWith(title.toLowerCase())
-    ? fullName
-    : `${title} ${fullName}`.trim();
+  return formatDoctorDisplayName(res.rows[0].TITLE, res.rows[0].FULL_NAME) || `Doctor #${doctorId}`;
 }
 
 // Insert a single Doctor Call / visit into visit_logs inside a transaction
@@ -330,13 +342,16 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
   } = queryParams;
 
   const conditions = ['1 = 1'];
+  const rxConditions = ['1 = 1'];
   const binds = {};
 
   if (reqUser.role === 'MPO') {
     conditions.push('vl.mpo_id = :requester_mpo_id');
+    rxConditions.push('pc.mpo_id = :requester_mpo_id');
     binds.requester_mpo_id = reqUser.mpo_id;
   } else if (reqUser.role === 'MANAGER') {
     conditions.push('(u.manager_id = :requester_mpo_id OR vl.mpo_id = :requester_mpo_id)');
+    rxConditions.push('(u.manager_id = :requester_mpo_id OR pc.mpo_id = :requester_mpo_id)');
     binds.requester_mpo_id = reqUser.mpo_id;
   }
 
@@ -345,12 +360,17 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
       TRUNC(CAST(vl.created_at AT TIME ZONE 'Asia/Dhaka' AS DATE)) = TRUNC(CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Dhaka' AS DATE))
       OR TRUNC(vl.visit_date) = TRUNC(CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Dhaka' AS DATE))
     )`);
+    rxConditions.push(`(
+      TRUNC(CAST(pc.created_at AT TIME ZONE 'Asia/Dhaka' AS DATE)) = TRUNC(CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Dhaka' AS DATE))
+      OR TRUNC(CAST(pc.capture_time AT TIME ZONE 'Asia/Dhaka' AS DATE)) = TRUNC(CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Dhaka' AS DATE))
+    )`);
   }
 
   if (filterMpoId && reqUser.role !== 'MPO') {
     const parsed = Number(filterMpoId);
     if (Number.isInteger(parsed) && parsed > 0) {
       conditions.push('vl.mpo_id = :filter_mpo_id');
+      rxConditions.push('pc.mpo_id = :filter_mpo_id');
       binds.filter_mpo_id = parsed;
     }
   }
@@ -359,6 +379,7 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
     const parsed = Number(filterDoctorId);
     if (Number.isInteger(parsed) && parsed > 0) {
       conditions.push('vl.doctor_id = :filter_doctor_id');
+      rxConditions.push('pc.doctor_id = :filter_doctor_id');
       binds.filter_doctor_id = parsed;
     }
   }
@@ -379,11 +400,13 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
   if (isNonEmptyString(fromDate)) {
     binds.from_date = parseDateValue(fromDate, 'from_date');
     conditions.push('TRUNC(vl.visit_date) >= TRUNC(:from_date)');
+    rxConditions.push('TRUNC(CAST(pc.capture_time AS DATE)) >= TRUNC(:from_date)');
   }
 
   if (isNonEmptyString(toDate)) {
     binds.to_date = parseDateValue(toDate, 'to_date');
     conditions.push('TRUNC(vl.visit_date) <= TRUNC(:to_date)');
+    rxConditions.push('TRUNC(CAST(pc.capture_time AS DATE)) <= TRUNC(:to_date)');
   }
 
   const limit = Math.min(200, Math.max(1, Number(rawLimit) || 100));
@@ -446,11 +469,7 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
   const legacyGiftsByVisit = new Map();
   if (legacyVisitIds.length > 0) {
     const giftBinds = {};
-    const placeholders = legacyVisitIds.map((id, idx) => {
-      const k = `vid${idx}`;
-      giftBinds[k] = id;
-      return `:${k}`;
-    });
+    const placeholders = buildInClause(legacyVisitIds, 'vid', giftBinds);
     const giftRes = await connection.execute(
       `SELECT vgi.visit_id, vgi.gift_id AS item_id, pi.gift_name AS name, vgi.qty_given AS quantity
        FROM visit_gift_items vgi
@@ -471,20 +490,177 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
     }
   }
 
-  return result.rows.map((row) => {
-    const rawName = String(row.DOCTOR_FULL_NAME || '').trim();
-    const rawTitle = String(row.DOCTOR_TITLE || '').trim();
-    const doctorName =
-      rawTitle && !rawName.toLowerCase().startsWith(rawTitle.toLowerCase())
-        ? `${rawTitle} ${rawName}`.trim()
-        : rawName;
+  // Batch-fetch Capture Rx rows linked by visit_id OR same (mpo_id, doctor_id, visit_date)
+  const attachedRxByVisitId = new Map();
+  const allPrescriptionIds = new Set();
 
+  if (result.rows.length > 0) {
+    const visitIds = [...new Set(result.rows.map((r) => r.VISIT_ID))];
+    const mpoIds = [...new Set(result.rows.map((r) => r.MPO_ID))];
+    const doctorIds = [...new Set(result.rows.map((r) => r.DOCTOR_ID))];
+
+    const rxMatchBinds = {};
+    const vPlaceholders = buildInClause(visitIds, 'vx', rxMatchBinds);
+    const mPlaceholders = buildInClause(mpoIds, 'mx', rxMatchBinds);
+    const dPlaceholders = buildInClause(doctorIds, 'dx', rxMatchBinds);
+
+    const attachedRxRes = await connection.execute(
+      `SELECT pc.prescription_id,
+              pc.mpo_id,
+              pc.doctor_id,
+              pc.visit_id,
+              pc.pharmacy_name,
+              pc.image_url,
+              TO_CHAR(pc.capture_time, 'YYYY-MM-DD') AS capture_date,
+              TO_CHAR(pc.capture_time, 'YYYY-MM-DD"T"HH24:MI:SS') AS capture_time
+       FROM prescription_captures pc
+       WHERE pc.visit_id IN (${vPlaceholders.join(', ')})
+          OR (
+            pc.visit_id IS NULL
+            AND pc.mpo_id IN (${mPlaceholders.join(', ')})
+            AND pc.doctor_id IN (${dPlaceholders.join(', ')})
+          )
+       ORDER BY pc.capture_time DESC`,
+      rxMatchBinds,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
+
+    // Map latest returned visit per (mpo_id, doctor_id, visit_date) for NULL visit_id fallback
+    const latestVisitByTuple = new Map();
+    for (const vRow of result.rows) {
+      const tupleKey = `${vRow.MPO_ID}|${vRow.DOCTOR_ID}|${vRow.VISIT_DATE}`;
+      if (!latestVisitByTuple.has(tupleKey)) {
+        latestVisitByTuple.set(tupleKey, vRow.VISIT_ID);
+      }
+    }
+
+    for (const rxRow of attachedRxRes.rows) {
+      const targetVisitId =
+        rxRow.VISIT_ID ||
+        latestVisitByTuple.get(`${rxRow.MPO_ID}|${rxRow.DOCTOR_ID}|${rxRow.CAPTURE_DATE}`) ||
+        null;
+      if (!targetVisitId) continue;
+
+      const list = attachedRxByVisitId.get(targetVisitId) || [];
+      list.push(rxRow);
+      attachedRxByVisitId.set(targetVisitId, list);
+      if (rxRow.PRESCRIPTION_ID) {
+        allPrescriptionIds.add(rxRow.PRESCRIPTION_ID);
+      }
+    }
+  }
+
+  // Query standalone Rx captures (visit_id IS NULL and no matching same-day visit)
+  // Skip standalone Rx rows only when caller explicitly filters by chamber_id or visit_shift
+  let standaloneRxRows = [];
+  if (!filterChamberId && !isNonEmptyString(filterShift)) {
+    const standaloneBinds = { ...binds };
+    delete standaloneBinds.filter_chamber_id;
+    delete standaloneBinds.filter_shift;
+
+    const standaloneRes = await connection.execute(
+      `SELECT pc.prescription_id,
+              pc.mpo_id,
+              u.sap_employee_code AS mpo_username,
+              u.full_name AS mpo_name,
+              pc.doctor_id,
+              d.title AS doctor_title,
+              d.full_name AS doctor_full_name,
+              d.degree AS doctor_degree,
+              d.specialty AS doctor_specialty,
+              d.doctor_class,
+              d.designation AS doctor_designation,
+              COALESCE(d.phone_number, d.mobile) AS doctor_phone,
+              d.hospital_name AS chamber_name,
+              d.chamber_address,
+              t.territory_id,
+              t.territory_name,
+              pc.pharmacy_name,
+              pc.image_url,
+              TO_CHAR(pc.capture_time, 'YYYY-MM-DD') AS visit_date,
+              TO_CHAR(pc.capture_time, 'YYYY-MM-DD"T"HH24:MI:SS') AS capture_time,
+              pc.capture_lat,
+              pc.capture_lng,
+              pc.sap_sync_status,
+              pc.sap_doc_number,
+              COALESCE(pc.created_at, pc.capture_time) AS sort_created_at
+       FROM prescription_captures pc
+       JOIN mpo_users u ON pc.mpo_id = u.mpo_id
+       JOIN doctors d ON pc.doctor_id = d.doctor_id
+       LEFT JOIN territories t ON d.territory_id = t.territory_id
+       WHERE pc.visit_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM visit_logs vl2
+           WHERE vl2.mpo_id = pc.mpo_id
+             AND vl2.doctor_id = pc.doctor_id
+             AND TRUNC(vl2.visit_date) = TRUNC(CAST(pc.capture_time AS DATE))
+         )
+         AND ${rxConditions.join(' AND ')}
+       ORDER BY COALESCE(pc.created_at, pc.capture_time) DESC
+       FETCH FIRST :fetch_limit ROWS ONLY`,
+      standaloneBinds,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
+
+    standaloneRxRows = standaloneRes.rows;
+    for (const row of standaloneRxRows) {
+      if (row.PRESCRIPTION_ID) {
+        allPrescriptionIds.add(row.PRESCRIPTION_ID);
+      }
+    }
+  }
+
+  // Batch-load PRESCRIPTION_ITEMS for all attached & standalone prescriptions
+  const itemsByPrescriptionId = new Map();
+  if (allPrescriptionIds.size > 0) {
+    const rxIds = Array.from(allPrescriptionIds);
+    const itemBinds = {};
+    const placeholders = buildInClause(rxIds, 'pid', itemBinds);
+
+    const itemRes = await connection.execute(
+      `SELECT pi.prescription_id,
+              pi.product_id,
+              COALESCE(pi.medicine_name, TRIM(pr.brand_name || ' ' || NVL(pr.strength_dosage, ''))) AS medicine_name,
+              pi.quantity
+       FROM prescription_items pi
+       LEFT JOIN products pr ON pi.product_id = pr.product_id
+       WHERE pi.prescription_id IN (${placeholders.join(', ')})
+       ORDER BY pi.rx_item_id ASC`,
+      itemBinds,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT }
+    );
+
+    for (const item of itemRes.rows) {
+      const list = itemsByPrescriptionId.get(item.PRESCRIPTION_ID) || [];
+      list.push({
+        product_id: item.PRODUCT_ID,
+        medicine_name: item.MEDICINE_NAME || null,
+        quantity: Number(item.QUANTITY || 1),
+      });
+      itemsByPrescriptionId.set(item.PRESCRIPTION_ID, list);
+    }
+  }
+
+  const visitEntries = result.rows.map((row) => {
+    const doctorName = formatDoctorDisplayName(row.DOCTOR_TITLE, row.DOCTOR_FULL_NAME);
     const targetBrands = normalizeTargetBrands(row.TARGET_BRANDS_JSON);
     const promotionalItems = row.PROMOTIONAL_ITEMS_JSON
       ? normalizePromotionalItems(row.PROMOTIONAL_ITEMS_JSON)
       : legacyGiftsByVisit.get(row.VISIT_ID) || [];
 
+    const prescriptions = (attachedRxByVisitId.get(row.VISIT_ID) || []).map((rx) => ({
+      prescription_id: rx.PRESCRIPTION_ID,
+      image_url: rx.IMAGE_URL || null,
+      pharmacy_name: rx.PHARMACY_NAME || null,
+      capture_time: rx.CAPTURE_TIME || null,
+      items: itemsByPrescriptionId.get(rx.PRESCRIPTION_ID) || [],
+    }));
+
+    const firstRxImage = prescriptions.find((rx) => rx.image_url)?.image_url || null;
+
     return {
+      entry_type: 'VISIT',
       visit_id: row.VISIT_ID,
       mpo_id: row.MPO_ID,
       mpo_username: row.MPO_USERNAME,
@@ -514,14 +690,71 @@ export async function queryVisitsList(connection, reqUser, queryParams = {}) {
       distance_meters: row.DISTANCE_METERS ?? null,
       remarks: row.REMARKS || null,
       gift_image_url: row.GIFT_IMAGE_URL || null,
-      prescription_photo_url: row.PRESCRIPTION_PHOTO_URL || null,
+      prescription_photo_url: row.PRESCRIPTION_PHOTO_URL || firstRxImage || null,
       target_brands: targetBrands,
       promotional_items: promotionalItems,
+      prescriptions,
       sap_sync_status: row.SAP_SYNC_STATUS,
       sap_doc_number: row.SAP_DOC_NUMBER || null,
       created_at: row.CREATED_AT,
     };
   });
+
+  const standaloneEntries = standaloneRxRows.map((row) => {
+    const doctorName = formatDoctorDisplayName(row.DOCTOR_TITLE, row.DOCTOR_FULL_NAME);
+    const rxObj = {
+      prescription_id: row.PRESCRIPTION_ID,
+      image_url: row.IMAGE_URL || null,
+      pharmacy_name: row.PHARMACY_NAME || null,
+      capture_time: row.CAPTURE_TIME || null,
+      items: itemsByPrescriptionId.get(row.PRESCRIPTION_ID) || [],
+    };
+
+    return {
+      entry_type: 'RX_ONLY',
+      visit_id: `rx-${row.PRESCRIPTION_ID}`,
+      prescription_id: row.PRESCRIPTION_ID,
+      mpo_id: row.MPO_ID,
+      mpo_username: row.MPO_USERNAME,
+      mpo_name: row.MPO_NAME,
+      doctor_id: row.DOCTOR_ID,
+      doctor_name: doctorName,
+      doctor_degree: row.DOCTOR_DEGREE,
+      doctor_specialty: row.DOCTOR_SPECIALTY,
+      doctor_class: row.DOCTOR_CLASS || null,
+      doctor_designation: row.DOCTOR_DESIGNATION || null,
+      doctor_phone: row.DOCTOR_PHONE || null,
+      chamber_id: null,
+      chamber_type: null,
+      chamber_name: row.CHAMBER_NAME || null,
+      chamber_address: row.CHAMBER_ADDRESS || null,
+      chamber_category: null,
+      territory_id: row.TERRITORY_ID ?? null,
+      territory_name: row.TERRITORY_NAME || null,
+      visit_date: row.VISIT_DATE,
+      check_in_time: row.CAPTURE_TIME,
+      visit_shift: null,
+      gps_lat: row.CAPTURE_LAT ?? null,
+      gps_lng: row.CAPTURE_LNG ?? null,
+      gps_location_name: row.PHARMACY_NAME || null,
+      gps_accuracy: null,
+      gps_timestamp: row.CAPTURE_TIME || null,
+      distance_meters: null,
+      remarks: row.PHARMACY_NAME ? `Standalone Rx (${row.PHARMACY_NAME})` : 'Standalone Rx Capture',
+      gift_image_url: null,
+      prescription_photo_url: row.IMAGE_URL || null,
+      target_brands: [],
+      promotional_items: [],
+      prescriptions: [rxObj],
+      sap_sync_status: row.SAP_SYNC_STATUS,
+      sap_doc_number: row.SAP_DOC_NUMBER || null,
+      created_at: row.SORT_CREATED_AT,
+    };
+  });
+
+  return [...visitEntries, ...standaloneEntries]
+    .sort((a, b) => new Date(b.created_at || b.check_in_time || 0) - new Date(a.created_at || a.check_in_time || 0))
+    .slice(0, limit);
 }
 
 export const prescriptionPhotoUpload = upload.single('prescription_photo');

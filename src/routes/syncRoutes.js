@@ -332,8 +332,9 @@ router.post('/upload-prescription-image', authenticateToken, upload.single('imag
 
 // ============================================================================
 // 4. POST /api/v1/sync/prescriptions
-//    Sync offline prescription captures and tagged medicines in batch
-//    Requires a logged visit for the same MPO & Doctor in the active tour cycle
+//    Sync offline prescription captures and tagged medicines in batch.
+//    Auto-links to latest same-day VISIT_LOGS entry if visit_id is omitted,
+//    or saves cleanly as standalone capture (visit_id = NULL) if none exists.
 // ============================================================================
 router.post('/prescriptions', authenticateToken, async (req, res) => {
   const { mpo_id, role, territory_id } = req.user;
@@ -385,26 +386,24 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
         const captureLat = toNullableNumber(rx.capture_lat ?? rx.latitude) ?? 0;
         const captureLng = toNullableNumber(rx.capture_lng ?? rx.longitude) ?? 0;
 
-        // Verify directly against visit_logs that the MPO logged a visit to this Doctor
-        const visitCheck = await connection.execute(
-          `SELECT COUNT(*) AS cnt
-           FROM visit_logs vl
-           WHERE vl.mpo_id = :mpo_id
-             AND vl.doctor_id = :doctor_id
-             AND (
-               vl.visit_id = :visit_id
-               OR TRUNC(vl.visit_date) >= TRUNC(:capture_time) - 1
-             )`,
-          {
-            mpo_id,
-            doctor_id: rx.doctor_id,
-            visit_id: isNonEmptyString(rx.visit_id) ? rx.visit_id.trim() : null,
-            capture_time: captureTimeObj,
-          }
-        );
-
-        if (visitCheck.rows[0].CNT === 0) {
-          throw new Error('Cannot submit Rx capture without a logged Doctor Call');
+        // Auto-link to latest same-day Doctor Call when visit_id is omitted (allow standalone NULL otherwise)
+        let resolvedVisitId = isNonEmptyString(rx.visit_id) ? rx.visit_id.trim() : null;
+        if (!resolvedVisitId) {
+          const latestVisitRes = await connection.execute(
+            `SELECT visit_id
+             FROM visit_logs
+             WHERE mpo_id = :mpo_id
+               AND doctor_id = :doctor_id
+               AND TRUNC(visit_date) = TRUNC(:capture_time)
+             ORDER BY created_at DESC NULLS LAST, check_in_time DESC
+             FETCH FIRST 1 ROW ONLY`,
+            {
+              mpo_id,
+              doctor_id: rx.doctor_id,
+              capture_time: captureTimeObj,
+            }
+          );
+          resolvedVisitId = latestVisitRes.rows[0]?.VISIT_ID ?? null;
         }
 
         // Save prescription header with Cloudinary URL
@@ -420,7 +419,7 @@ router.post('/prescriptions', authenticateToken, async (req, res) => {
             prescription_id: rx.prescription_id,
             mpo_id,
             doctor_id: rx.doctor_id,
-            visit_id: rx.visit_id ?? null,
+            visit_id: resolvedVisitId,
             pharmacy_name: rx.pharmacy_name || null,
             image_url: rx.image_url.trim(),
             capture_time: captureTimeObj,
