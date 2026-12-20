@@ -893,13 +893,377 @@ router.get(
   }
 );
 
+// Helper: Parse YYYY-MM-DD date query param safely
+function parseApprovalDateParam(raw, fieldName) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return null;
+  }
+  const str = String(raw).trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    throw new Error(`Invalid ${fieldName}. Expected YYYY-MM-DD`);
+  }
+  const parsed = new Date(`${str}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error(`Invalid ${fieldName}. Expected YYYY-MM-DD`);
+  }
+  return str;
+}
+
+const VALID_APPROVAL_STATUS_FILTERS = ['PENDING', 'APPROVED', 'REJECTED', 'ALL'];
+const VALID_APPROVAL_TYPE_FILTERS = ['ALL', 'NEW_DOCTOR', 'ADD_CHAMBER'];
+
+// ============================================================================
+// 1B. GET /api/v1/doctors/approvals
+//     Status-filtered approvals history (PENDING, APPROVED, REJECTED, ALL)
+//     with counts, reviewer info, and decision_note for Web Portal
+// ============================================================================
+router.get(
+  '/approvals',
+  authenticateToken,
+  authorizeRoles('MANAGER', 'ADMIN'),
+  async (req, res) => {
+    const rawStatus = req.query?.status;
+    const rawType = req.query?.type;
+    const rawSearch = req.query?.search;
+
+    const statusFilter = isNonEmptyString(rawStatus)
+      ? rawStatus.trim().toUpperCase()
+      : 'PENDING';
+    if (!VALID_APPROVAL_STATUS_FILTERS.includes(statusFilter)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid status filter. Allowed: ${VALID_APPROVAL_STATUS_FILTERS.join(', ')}`,
+      });
+    }
+
+    const typeFilter = isNonEmptyString(rawType)
+      ? rawType.trim().toUpperCase()
+      : 'ALL';
+    if (!VALID_APPROVAL_TYPE_FILTERS.includes(typeFilter)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid type filter. Allowed: ${VALID_APPROVAL_TYPE_FILTERS.join(', ')}`,
+      });
+    }
+
+    let fromDateStr = null;
+    let toDateStr = null;
+    try {
+      fromDateStr = parseApprovalDateParam(req.query?.from_date, 'from_date');
+      toDateStr = parseApprovalDateParam(req.query?.to_date, 'to_date');
+    } catch (dateErr) {
+      return res.status(400).json({
+        success: false,
+        message: dateErr.message,
+      });
+    }
+
+    const isAdmin = req.user.role === 'ADMIN';
+    const baseBinds = isAdmin
+      ? {}
+      : {
+          manager_id: req.user.mpo_id,
+          territory_id: req.user.territory_id ?? null,
+        };
+
+    const docDateExpr = `CASE WHEN UPPER(d.approval_status) = 'PENDING' THEN d.created_at ELSE COALESCE(d.updated_at, d.created_at) END`;
+    const chDateExpr = `CASE WHEN UPPER(dc.status) = 'PENDING' THEN dc.created_at ELSE COALESCE(dc.updated_at, dc.created_at) END`;
+
+    const docConditions = [
+      `UPPER(d.approval_status) IN ('PENDING', 'ACTIVE', 'APPROVED', 'REJECTED')`,
+    ];
+    const chConditions = [
+      `UPPER(dc.status) IN ('PENDING', 'APPROVED', 'REJECTED')`,
+      // Exclude initial chamber rows bundled with NEW_DOCTOR (pending, rejected cascade, or initial approved)
+      `NOT (
+        dc.chamber_id = (SELECT MIN(dc0.chamber_id) FROM doctor_chambers dc0 WHERE dc0.doctor_id = dc.doctor_id)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM activity_logs alc
+          WHERE alc.entity_type = 'CHAMBER'
+            AND alc.entity_id = dc.chamber_id
+            AND alc.action_type IN ('NEW_CHAMBER_REQUEST', 'CHAMBER_VERIFIED')
+        )
+      )`,
+      `NOT (UPPER(dc.status) = 'PENDING' AND UPPER(d.approval_status) = 'PENDING')`,
+      `NOT (UPPER(dc.status) = 'REJECTED' AND UPPER(d.approval_status) = 'REJECTED')`,
+    ];
+
+    if (!isAdmin) {
+      docConditions.push('(u.manager_id = :manager_id OR d.territory_id = :territory_id)');
+      chConditions.push('(u.manager_id = :manager_id OR dc.territory_id = :territory_id)');
+    }
+
+    if (fromDateStr) {
+      baseBinds.from_date = fromDateStr;
+      docConditions.push(`TRUNC(CAST(${docDateExpr} AS DATE)) >= TO_DATE(:from_date, 'YYYY-MM-DD')`);
+      chConditions.push(`TRUNC(CAST(${chDateExpr} AS DATE)) >= TO_DATE(:from_date, 'YYYY-MM-DD')`);
+    }
+
+    if (toDateStr) {
+      baseBinds.to_date = toDateStr;
+      docConditions.push(`TRUNC(CAST(${docDateExpr} AS DATE)) <= TO_DATE(:to_date, 'YYYY-MM-DD')`);
+      chConditions.push(`TRUNC(CAST(${chDateExpr} AS DATE)) <= TO_DATE(:to_date, 'YYYY-MM-DD')`);
+    }
+
+    let connection;
+    try {
+      connection = await getConnection();
+
+      const [doctorsRes, chambersRes] = await Promise.all([
+        connection.execute(
+          `SELECT d.doctor_id,
+                  d.title,
+                  d.full_name,
+                  d.bmdc_reg_no,
+                  COALESCE(d.phone_number, d.mobile) AS phone_number,
+                  d.dob_day_month,
+                  d.marriage_day_month,
+                  d.gender,
+                  d.religion,
+                  d.morning_institute,
+                  NVL(d.is_qualified, 1) AS is_qualified,
+                  d.degree,
+                  d.specialize_degrees,
+                  d.specialty,
+                  d.designation,
+                  d.doctor_class,
+                  d.doctor_type,
+                  d.chamber_address,
+                  d.chamber_lat,
+                  d.chamber_lng,
+                  d.nameplate_image_url,
+                  d.approval_status,
+                  d.rejection_reason,
+                  d.rejection_comment,
+                  d.created_at,
+                  d.updated_at,
+                  u.full_name AS submitted_by_name,
+                  t.territory_name,
+                  dc.chamber_id,
+                  dc.chamber_type,
+                  dc.chamber_name,
+                  dc.chamber_phone,
+                  dc.work_location,
+                  dc.visiting_shift,
+                  dc.visiting_days,
+                  dc.patients_per_day,
+                  dc.chamber_category,
+                  dc.target_brands_json,
+                  dc.gps_location_name,
+                  dc.gps_accuracy,
+                  dc.gps_timestamp,
+                  dc.nameplate_photo_url,
+                  dc.visiting_card_photo_url,
+                  dc.notes,
+                  (
+                    SELECT rev.full_name
+                    FROM activity_logs al
+                    JOIN mpo_users rev ON al.actor_id = rev.mpo_id
+                    WHERE al.entity_type = 'DOCTOR'
+                      AND al.entity_id = d.doctor_id
+                      AND al.action_type = 'DOCTOR_VERIFIED'
+                    ORDER BY al.created_at DESC
+                    FETCH FIRST 1 ROW ONLY
+                  ) AS reviewed_by_name
+           FROM doctors d
+           LEFT JOIN mpo_users u ON d.created_by_mpo_id = u.mpo_id
+           LEFT JOIN territories t ON d.territory_id = t.territory_id
+           OUTER APPLY (
+             SELECT *
+             FROM doctor_chambers dc2
+             WHERE dc2.doctor_id = d.doctor_id
+             ORDER BY dc2.chamber_id ASC
+             FETCH FIRST 1 ROW ONLY
+           ) dc
+           WHERE ${docConditions.join(' AND ')}`,
+          baseBinds
+        ),
+        connection.execute(
+          `SELECT dc.*,
+                  t.territory_name,
+                  u.full_name AS submitted_by_name,
+                  d.title,
+                  d.full_name AS doctor_full_name,
+                  d.bmdc_reg_no,
+                  COALESCE(d.phone_number, d.mobile) AS phone_number,
+                  d.degree,
+                  d.specialty,
+                  d.designation,
+                  d.doctor_class,
+                  d.approval_status AS doctor_approval_status,
+                  (
+                    SELECT rev.full_name
+                    FROM activity_logs al
+                    JOIN mpo_users rev ON al.actor_id = rev.mpo_id
+                    WHERE al.entity_type = 'CHAMBER'
+                      AND al.entity_id = dc.chamber_id
+                      AND al.action_type = 'CHAMBER_VERIFIED'
+                    ORDER BY al.created_at DESC
+                    FETCH FIRST 1 ROW ONLY
+                  ) AS reviewed_by_name
+           FROM doctor_chambers dc
+           JOIN doctors d ON dc.doctor_id = d.doctor_id
+           LEFT JOIN territories t ON dc.territory_id = t.territory_id
+           LEFT JOIN mpo_users u ON COALESCE(dc.created_by_mpo_id, d.created_by_mpo_id) = u.mpo_id
+           WHERE ${chConditions.join(' AND ')}`,
+          baseBinds
+        ),
+      ]);
+
+      const doctorItems = doctorsRes.rows.map((row) => {
+        const rawStatus = String(row.APPROVAL_STATUS || 'PENDING').toUpperCase();
+        const status = rawStatus === 'ACTIVE' ? 'APPROVED' : rawStatus;
+        const nameplateUrl = row.NAMEPLATE_PHOTO_URL || row.NAMEPLATE_IMAGE_URL || null;
+        const decisionNote =
+          status === 'REJECTED'
+            ? row.REJECTION_COMMENT || row.REJECTION_REASON || null
+            : status === 'APPROVED'
+              ? row.REJECTION_COMMENT || null
+              : null;
+
+        return {
+          request_type: 'NEW_DOCTOR',
+          status,
+          doctor_id: row.DOCTOR_ID,
+          chamber_id: row.CHAMBER_ID ?? null,
+          full_name: buildDisplayName(row.TITLE, row.FULL_NAME),
+          bmdc_reg_no: row.BMDC_REG_NO || null,
+          phone_number: row.PHONE_NUMBER || null,
+          dob_day_month: row.DOB_DAY_MONTH || null,
+          marriage_day_month: row.MARRIAGE_DAY_MONTH || null,
+          gender: row.GENDER || null,
+          religion: row.RELIGION || null,
+          morning_institute: row.MORNING_INSTITUTE || null,
+          is_qualified: Number(row.IS_QUALIFIED ?? 1),
+          degree: row.DEGREE,
+          specialize_degrees: parseStringArray(row.SPECIALIZE_DEGREES),
+          specialty: row.SPECIALTY,
+          designation: row.DESIGNATION || null,
+          doctor_class: row.DOCTOR_CLASS || formatDoctorCategory(row.DOCTOR_TYPE),
+          category: formatDoctorCategory(row.DOCTOR_TYPE, row.DOCTOR_CLASS),
+          chamber_type: row.CHAMBER_TYPE || 'Base/Regular',
+          chamber_name: row.CHAMBER_NAME || null,
+          chamber_address: row.CHAMBER_ADDRESS,
+          chamber_phone: row.CHAMBER_PHONE || null,
+          work_location: row.WORK_LOCATION || null,
+          visiting_shift: row.VISITING_SHIFT || null,
+          visiting_days: row.VISITING_DAYS || null,
+          patients_per_day: row.PATIENTS_PER_DAY ?? null,
+          chamber_category: row.CHAMBER_CATEGORY || null,
+          target_brands: normalizeTargetBrands(row.TARGET_BRANDS_JSON),
+          chamber_lat: row.CHAMBER_LAT,
+          chamber_lng: row.CHAMBER_LNG,
+          gps_location_name: row.GPS_LOCATION_NAME || null,
+          gps_accuracy: row.GPS_ACCURACY ?? null,
+          gps_timestamp: row.GPS_TIMESTAMP || null,
+          nameplate_image_url: nameplateUrl,
+          visiting_card_photo_url: row.VISITING_CARD_PHOTO_URL || null,
+          notes: row.NOTES || null,
+          submitted_by_name: row.SUBMITTED_BY_NAME || null,
+          territory_name: row.TERRITORY_NAME || null,
+          created_at: row.CREATED_AT || null,
+          reviewed_at: status === 'PENDING' ? null : row.UPDATED_AT || row.CREATED_AT || null,
+          reviewed_by_name: status === 'PENDING' ? null : row.REVIEWED_BY_NAME || null,
+          decision_note: decisionNote,
+        };
+      });
+
+      const chamberItems = chambersRes.rows.map((row) => {
+        const status = String(row.STATUS || 'PENDING').toUpperCase();
+        const mapped = mapChamberRow(row);
+        const decisionNote =
+          status === 'PENDING' ? null : row.REJECTION_COMMENT || null;
+
+        return {
+          ...mapped,
+          request_type: 'ADD_CHAMBER',
+          status,
+          doctor_id: row.DOCTOR_ID,
+          chamber_id: row.CHAMBER_ID,
+          full_name: buildDisplayName(row.TITLE, row.DOCTOR_FULL_NAME),
+          bmdc_reg_no: row.BMDC_REG_NO || null,
+          phone_number: row.PHONE_NUMBER || null,
+          degree: row.DEGREE,
+          specialty: row.SPECIALTY,
+          designation: row.DESIGNATION || null,
+          doctor_class: row.DOCTOR_CLASS || null,
+          nameplate_image_url: mapped.nameplate_photo_url || null,
+          submitted_by_name: row.SUBMITTED_BY_NAME || null,
+          created_at: row.CREATED_AT || null,
+          reviewed_at: status === 'PENDING' ? null : row.UPDATED_AT || row.CREATED_AT || null,
+          reviewed_by_name: status === 'PENDING' ? null : row.REVIEWED_BY_NAME || null,
+          decision_note: decisionNote,
+        };
+      });
+
+      const allScopedItems = [...doctorItems, ...chamberItems];
+
+      const counts = {
+        pending: allScopedItems.filter((item) => item.status === 'PENDING').length,
+        approved: allScopedItems.filter((item) => item.status === 'APPROVED').length,
+        rejected: allScopedItems.filter((item) => item.status === 'REJECTED').length,
+      };
+
+      const searchTerm = isNonEmptyString(rawSearch) ? rawSearch.trim().toLowerCase() : '';
+
+      const filteredItems = allScopedItems
+        .filter((item) => {
+          if (statusFilter !== 'ALL' && item.status !== statusFilter) return false;
+          if (typeFilter !== 'ALL' && item.request_type !== typeFilter) return false;
+          if (searchTerm) {
+            const haystack = [
+              item.full_name,
+              item.phone_number,
+              item.bmdc_reg_no,
+              item.chamber_name,
+              item.submitted_by_name,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(searchTerm)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const aTime = new Date(a.reviewed_at || a.created_at || 0).getTime();
+          const bTime = new Date(b.reviewed_at || b.created_at || 0).getTime();
+          return bTime - aTime;
+        });
+
+      res.json({
+        success: true,
+        counts,
+        items: filteredItems,
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to load approvals history',
+        error: error.message,
+      });
+    } finally {
+      await closeConnection(connection);
+    }
+  }
+);
+
 // ============================================================================
 // 2. POST /api/v1/doctors/verify & POST /api/v1/doctors/chambers/verify
 //    Requires comment on REJECTED; approving doctor approves initial chamber
 // ============================================================================
 async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
   const body = req.body || {};
-  const { doctor_id, chamber_id, action, comment, rejection_reason, rejection_comment } = body;
+  const {
+    doctor_id,
+    chamber_id,
+    action,
+    comment,
+    approval_note,
+    rejection_reason,
+    rejection_comment,
+  } = body;
 
   const normalizedAction = typeof action === 'string' ? action.trim().toUpperCase() : '';
   if (!['APPROVED', 'ACTIVE', 'REJECTED'].includes(normalizedAction)) {
@@ -910,8 +1274,10 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
   }
 
   const isReject = normalizedAction === 'REJECTED';
-  const rawComment = comment ?? rejection_comment ?? rejection_reason;
-  const cleanComment = isNonEmptyString(rawComment) ? rawComment.trim() : null;
+  const rawComment = isReject
+    ? comment ?? rejection_comment ?? rejection_reason
+    : approval_note ?? comment;
+  const cleanComment = isNonEmptyString(rawComment) ? rawComment.trim().slice(0, 490) : null;
 
   if (isReject && !cleanComment) {
     return res.status(400).json({
@@ -954,7 +1320,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
          WHERE chamber_id = :chamber_id`,
         {
           status: chamberStatus,
-          rejection_comment: isReject ? cleanComment : null,
+          rejection_comment: cleanComment,
           chamber_id: parsedChamberId,
         },
         { autoCommit: false }
@@ -966,15 +1332,19 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
           `UPDATE doctors
            SET approval_status = 'ACTIVE',
                rejection_reason = NULL,
-               rejection_comment = NULL,
+               rejection_comment = :approval_note,
                updated_at = SYSTIMESTAMP
            WHERE doctor_id = :doctor_id`,
-          { doctor_id: ch.DOCTOR_ID },
+          {
+            approval_note: cleanComment,
+            doctor_id: ch.DOCTOR_ID,
+          },
           { autoCommit: false }
         );
       }
 
       const doctorName = buildDisplayName(ch.TITLE, ch.FULL_NAME);
+      const baseDesc = `${chamberStatus} ${ch.CHAMBER_TYPE || ''} chamber for ${doctorName}`.trim();
 
       await logActivity({
         conn: connection,
@@ -985,7 +1355,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
         entityType: 'CHAMBER',
         entityId: parsedChamberId,
         territoryId: ch.TERRITORY_ID || null,
-        description: `${chamberStatus} ${ch.CHAMBER_TYPE || ''} chamber for ${doctorName}`.trim(),
+        description: cleanComment ? `${baseDesc} — Note: ${cleanComment}` : baseDesc,
       });
 
       await connection.commit();
@@ -994,6 +1364,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
         message: 'Chamber status updated successfully',
         chamber_id: parsedChamberId,
         status: chamberStatus,
+        decision_note: cleanComment,
       });
     } catch (error) {
       await safeRollback(connection);
@@ -1046,7 +1417,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
       {
         approval_status: dbStatus,
         rejection_reason: isReject ? cleanComment : null,
-        rejection_comment: isReject ? cleanComment : null,
+        rejection_comment: cleanComment,
         doctor_id: parsedDoctorId,
       },
       { autoCommit: false }
@@ -1061,11 +1432,13 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
          AND UPPER(status) = 'PENDING'`,
       {
         chamber_status: chamberStatus,
-        rejection_comment: isReject ? cleanComment : null,
+        rejection_comment: cleanComment,
         doctor_id: parsedDoctorId,
       },
       { autoCommit: false }
     );
+
+    const baseDesc = `${actionLabel} Doctor Enlistment for ${doctorName}`;
 
     await logActivity({
       conn: connection,
@@ -1076,7 +1449,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
       entityType: 'DOCTOR',
       entityId: parsedDoctorId,
       territoryId,
-      description: `${actionLabel} Doctor Enlistment for ${doctorName}`,
+      description: cleanComment ? `${baseDesc} — Note: ${cleanComment}` : baseDesc,
     });
 
     await connection.commit();
@@ -1084,6 +1457,7 @@ async function handleVerifyDoctorOrChamber(req, res, forceChamber = false) {
     return res.json({
       success: true,
       message: 'Doctor status updated successfully',
+      decision_note: cleanComment,
     });
   } catch (error) {
     await safeRollback(connection);
