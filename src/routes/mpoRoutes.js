@@ -17,6 +17,15 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+function formatDoctorDisplayName(title, fullName) {
+  const rawName = String(fullName || '').trim();
+  const cleanTitle = String(title || '').trim();
+  if (!cleanTitle) return rawName;
+  return rawName.toLowerCase().startsWith(cleanTitle.toLowerCase())
+    ? rawName
+    : `${cleanTitle} ${rawName}`.trim();
+}
+
 // GET /api/v1/mpo/dashboard - Summary stats and recent activity for home screen
 router.get('/dashboard', authenticateToken, async (req, res) => {
   const { mpo_id } = req.user;
@@ -197,6 +206,123 @@ router.get('/doctors/requests', authenticateToken, async (req, res) => {
     await closeConnection(connection);
   }
 });
+
+// GET /api/v1/mpo/rejected-proposals - Recent (30d) rejected doctor & chamber proposals for App Home notices
+router.get(
+  '/rejected-proposals',
+  authenticateToken,
+  authorizeRoles('MPO', 'MANAGER'),
+  async (req, res) => {
+    const { mpo_id } = req.user;
+    let connection;
+
+    try {
+      connection = await getConnection();
+
+      const [rejectedDoctorsRes, rejectedChambersRes] = await Promise.all([
+        connection.execute(
+          `SELECT d.doctor_id,
+                  d.title,
+                  d.full_name,
+                  COALESCE(ch.chamber_name, d.hospital_name, ch.chamber_address, d.chamber_address) AS chamber_name,
+                  COALESCE(d.rejection_comment, d.rejection_reason) AS rejection_reason,
+                  (
+                    SELECT u.full_name
+                    FROM activity_logs al
+                    JOIN mpo_users u ON al.actor_id = u.mpo_id
+                    WHERE al.entity_type = 'DOCTOR'
+                      AND al.entity_id = d.doctor_id
+                      AND al.action_type = 'DOCTOR_VERIFIED'
+                      AND UPPER(al.description) LIKE 'REJECTED%'
+                    ORDER BY al.created_at DESC
+                    FETCH FIRST 1 ROW ONLY
+                  ) AS reviewed_by_name,
+                  COALESCE(d.updated_at, d.created_at) AS reviewed_at
+           FROM doctors d
+           OUTER APPLY (
+             SELECT dc.chamber_name, dc.chamber_address
+             FROM doctor_chambers dc
+             WHERE dc.doctor_id = d.doctor_id
+             ORDER BY dc.chamber_id ASC
+             FETCH FIRST 1 ROW ONLY
+           ) ch
+           WHERE d.created_by_mpo_id = :mpo_id
+             AND UPPER(d.approval_status) = 'REJECTED'
+             AND COALESCE(d.updated_at, d.created_at) >= SYSTIMESTAMP - INTERVAL '30' DAY
+           ORDER BY COALESCE(d.updated_at, d.created_at) DESC`,
+          { mpo_id }
+        ),
+        connection.execute(
+          `SELECT dc.chamber_id,
+                  dc.doctor_id,
+                  d.title,
+                  d.full_name,
+                  COALESCE(dc.chamber_name, dc.chamber_address) AS chamber_name,
+                  dc.rejection_comment AS rejection_reason,
+                  (
+                    SELECT u.full_name
+                    FROM activity_logs al
+                    JOIN mpo_users u ON al.actor_id = u.mpo_id
+                    WHERE al.entity_type = 'CHAMBER'
+                      AND al.entity_id = dc.chamber_id
+                      AND al.action_type = 'CHAMBER_VERIFIED'
+                      AND UPPER(al.description) LIKE 'REJECTED%'
+                    ORDER BY al.created_at DESC
+                    FETCH FIRST 1 ROW ONLY
+                  ) AS reviewed_by_name,
+                  COALESCE(dc.updated_at, dc.created_at) AS reviewed_at
+           FROM doctor_chambers dc
+           JOIN doctors d ON dc.doctor_id = d.doctor_id
+           WHERE dc.created_by_mpo_id = :mpo_id
+             AND UPPER(dc.status) = 'REJECTED'
+             AND UPPER(d.approval_status) <> 'REJECTED'
+             AND COALESCE(dc.updated_at, dc.created_at) >= SYSTIMESTAMP - INTERVAL '30' DAY
+           ORDER BY COALESCE(dc.updated_at, dc.created_at) DESC`,
+          { mpo_id }
+        ),
+      ]);
+
+      const doctorItems = rejectedDoctorsRes.rows.map((r) => ({
+        request_type: 'NEW_DOCTOR',
+        id: r.DOCTOR_ID,
+        doctor_name: formatDoctorDisplayName(r.TITLE, r.FULL_NAME),
+        chamber_name: r.CHAMBER_NAME || null,
+        rejection_reason: r.REJECTION_REASON || null,
+        reviewed_by_name: r.REVIEWED_BY_NAME || null,
+        reviewed_at: r.REVIEWED_AT || null,
+      }));
+
+      const chamberItems = rejectedChambersRes.rows.map((r) => ({
+        request_type: 'ADD_CHAMBER',
+        id: r.CHAMBER_ID,
+        doctor_id: r.DOCTOR_ID,
+        doctor_name: formatDoctorDisplayName(r.TITLE, r.FULL_NAME),
+        chamber_name: r.CHAMBER_NAME || null,
+        rejection_reason: r.REJECTION_REASON || null,
+        reviewed_by_name: r.REVIEWED_BY_NAME || null,
+        reviewed_at: r.REVIEWED_AT || null,
+      }));
+
+      const items = [...doctorItems, ...chamberItems].sort(
+        (a, b) => new Date(b.reviewed_at || 0).getTime() - new Date(a.reviewed_at || 0).getTime()
+      );
+
+      res.json({
+        success: true,
+        count: items.length,
+        items,
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: 'Failed to load rejected proposals',
+        error: error.message,
+      });
+    } finally {
+      await closeConnection(connection);
+    }
+  }
+);
 
 // PATCH /api/v1/mpo/doctors/:doctorId/approval - Approve or reject a doctor request (MANAGER or ADMIN only)
 router.patch(
