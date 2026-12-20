@@ -1,3 +1,4 @@
 node_modules/
 .env
 uploads/
+database/seed_ziska_products_67.sql
